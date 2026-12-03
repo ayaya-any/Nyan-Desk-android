@@ -1,0 +1,937 @@
+package com.nyandesk.android.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CastConnected
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.nyandesk.android.core.ConnectionMode
+import com.nyandesk.android.core.ControlPreferences
+import com.nyandesk.android.core.ProtocolConstants
+import com.nyandesk.android.core.QualityPreset
+import com.nyandesk.android.core.RecentConnection
+import com.nyandesk.android.core.ServiceSettings
+import com.nyandesk.android.core.TouchControlMode
+import com.nyandesk.android.core.VideoCodecType
+import com.nyandesk.android.core.formatDeviceIdDisplay
+import com.nyandesk.android.network.DiscoveredLanPeer
+import com.nyandesk.android.network.RendezvousStatus
+import com.nyandesk.android.ui.theme.StatusAmber
+import com.nyandesk.android.ui.theme.StatusGreen
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(viewModel: MainViewModel) {
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    val rendezvousStatus by viewModel.rendezvousStatus.collectAsState()
+    val serviceSettings by viewModel.serviceSettings.collectAsState()
+    val controlPrefs by viewModel.controlPrefs.collectAsState()
+    val recentConnections by viewModel.recentConnections.collectAsState()
+    val lanPeers by viewModel.lanPeers.collectAsState()
+    val clientName by viewModel.clientName.collectAsState()
+
+    var pendingLanPeer by remember { mutableStateOf<DiscoveredLanPeer?>(null) }
+    var pendingRecent by remember { mutableStateOf<RecentConnection?>(null) }
+
+    Scaffold(
+        topBar = {
+            CenterAlignedTopAppBar(
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.DesktopWindows,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(24.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Nyan-Desk", fontWeight = FontWeight.Bold)
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Rounded.CastConnected, contentDescription = null) },
+                    label = { Text("远程控制") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Rounded.Radar, contentDescription = null) },
+                    label = { Text(if (lanPeers.isEmpty()) "局域网" else "局域网 (${lanPeers.size})") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                    label = { Text("设置") },
+                )
+            }
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            when (selectedTab) {
+                0 -> ConnectTab(
+                    rendezvousStatus = rendezvousStatus,
+                    controlPrefs = controlPrefs,
+                    recentConnections = recentConnections,
+                    onOpenSettings = { selectedTab = 2 },
+                    onUpdateControlPrefs = { viewModel.saveControlPreferences(it) },
+                    onConnectDeviceId = { id, pw -> viewModel.connectByDeviceId(id, pw) },
+                    onConnectDirect = { host, port, pw -> viewModel.connectDirect(host, port, pw) },
+                    onSelectRecent = { pendingRecent = it },
+                    onRemoveRecent = { viewModel.removeRecent(it) },
+                    onNotify = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                )
+
+                1 -> LanDiscoveryTab(
+                    peers = lanPeers,
+                    onSelectPeer = { pendingLanPeer = it },
+                )
+
+                2 -> SettingsTab(
+                    localDeviceId = viewModel.localDeviceId,
+                    clientName = clientName,
+                    serviceSettings = serviceSettings,
+                    rendezvousStatus = rendezvousStatus,
+                    controlPrefs = controlPrefs,
+                    onSaveClientName = { viewModel.updateClientName(it) },
+                    onSaveService = {
+                        viewModel.saveServiceSettings(it)
+                        scope.launch { snackbarHostState.showSnackbar("中继与打洞服务配置已保存") }
+                    },
+                    onSaveControlPrefs = { viewModel.saveControlPreferences(it) },
+                )
+            }
+        }
+    }
+
+    pendingLanPeer?.let { peer ->
+        QuickPasswordDialog(
+            title = "连接 ${peer.hostName}",
+            subtitle = "${peer.ipAddress}:${peer.listenPort} · ID ${formatDeviceIdDisplay(peer.deviceId)}",
+            onDismiss = { pendingLanPeer = null },
+            onConfirm = { pw ->
+                pendingLanPeer = null
+                viewModel.connectDirect(peer.ipAddress, peer.listenPort, pw, peer.hostName)
+            },
+        )
+    }
+
+    pendingRecent?.let { recent ->
+        QuickPasswordDialog(
+            title = "重新连接 ${recent.label}",
+            subtitle = if (recent.mode == ConnectionMode.DirectIp) {
+                "直连 ${recent.target}:${recent.port}"
+            } else {
+                "设备码 ${formatDeviceIdDisplay(recent.target)}"
+            },
+            onDismiss = { pendingRecent = null },
+            onConfirm = { pw ->
+                pendingRecent = null
+                if (recent.mode == ConnectionMode.DirectIp) {
+                    viewModel.connectDirect(recent.target, recent.port, pw, recent.label)
+                } else {
+                    viewModel.connectByDeviceId(recent.target, pw, recent.label)
+                }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ConnectTab(
+    rendezvousStatus: RendezvousStatus,
+    controlPrefs: ControlPreferences,
+    recentConnections: List<RecentConnection>,
+    onOpenSettings: () -> Unit,
+    onUpdateControlPrefs: (ControlPreferences) -> Unit,
+    onConnectDeviceId: (String, String) -> Unit,
+    onConnectDirect: (String, Int, String) -> Unit,
+    onSelectRecent: (RecentConnection) -> Unit,
+    onRemoveRecent: (String) -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    var mode by rememberSaveable {
+        mutableStateOf(if (rendezvousStatus.enabled) ConnectionMode.DeviceId else ConnectionMode.DirectIp)
+    }
+    var deviceIdInput by rememberSaveable { mutableStateOf("") }
+    var hostInput by rememberSaveable { mutableStateOf("") }
+    var portInput by rememberSaveable { mutableStateOf(ProtocolConstants.DEFAULT_LISTEN_PORT.toString()) }
+    var passwordInput by rememberSaveable { mutableStateOf("") }
+    var showPassword by rememberSaveable { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        // Nyan-Desk-Service Live Status Card
+        Card(
+            onClick = onOpenSettings,
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (rendezvousStatus.registered) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (rendezvousStatus.registered) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                        contentDescription = null,
+                        tint = if (rendezvousStatus.registered) StatusGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Nyan-Desk-Service 中继与打洞",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        rendezvousStatus.registered -> StatusGreen
+                                        rendezvousStatus.enabled -> StatusAmber
+                                        else -> MaterialTheme.colorScheme.outline
+                                    },
+                                ),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = rendezvousStatus.statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = "配置服务",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        // Main Remote Connect Card
+        Card(
+            shape = RoundedCornerShape(26.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text(
+                    text = "控制远程桌面",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = mode == ConnectionMode.DeviceId,
+                        onClick = { mode = ConnectionMode.DeviceId },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    ) { Text("9 位设备码") }
+                    SegmentedButton(
+                        selected = mode == ConnectionMode.DirectIp,
+                        onClick = { mode = ConnectionMode.DirectIp },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    ) { Text("IP 直连") }
+                }
+
+                if (mode == ConnectionMode.DeviceId) {
+                    OutlinedTextField(
+                        value = deviceIdInput,
+                        onValueChange = { raw ->
+                            val digits = raw.filter { it.isDigit() }.take(9)
+                            deviceIdInput = formatDeviceIdDisplay(digits)
+                        },
+                        label = { Text("远端 9 位设备码") },
+                        placeholder = { Text("例如：123 456 789") },
+                        leadingIcon = { Icon(Icons.Rounded.Computer, contentDescription = null) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = hostInput,
+                            onValueChange = { hostInput = it },
+                            label = { Text("主机 IP 或域名") },
+                            placeholder = { Text("192.168.1.100") },
+                            leadingIcon = { Icon(Icons.Rounded.Lan, contentDescription = null) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.7f),
+                        )
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = { portInput = it.filter { c -> c.isDigit() }.take(5) },
+                            label = { Text("端口") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.weight(0.85f),
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = passwordInput,
+                    onValueChange = { passwordInput = it },
+                    label = { Text("访问密码（临时密码或无人值守密码）") },
+                    leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "切换密码可见",
+                            )
+                        }
+                    },
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // Quick Quality Preset Chips
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "画面预设（${controlPrefs.preferredCodec.label} · ${controlPrefs.targetFps} FPS）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        QualityPreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = controlPrefs.qualityPreset == preset,
+                                onClick = {
+                                    onUpdateControlPrefs(controlPrefs.copy(qualityPreset = preset))
+                                },
+                                label = { Text(preset.label) },
+                            )
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        if (passwordInput.isEmpty()) {
+                            onNotify("请输入被控端的访问密码")
+                            return@Button
+                        }
+                        if (mode == ConnectionMode.DeviceId) {
+                            val digits = deviceIdInput.filter { it.isDigit() }
+                            if (digits.length != 9) {
+                                onNotify("请输入完整的 9 位设备码")
+                                return@Button
+                            }
+                            if (!rendezvousStatus.registered) {
+                                onNotify("中继服务未在线，请先在「设置」中配置并启用 Nyan-Desk-Service")
+                                return@Button
+                            }
+                            onConnectDeviceId(digits, passwordInput)
+                        } else {
+                            val host = hostInput.trim()
+                            if (host.isEmpty()) {
+                                onNotify("请输入目标主机 IP 地址")
+                                return@Button
+                            }
+                            val port = portInput.toIntOrNull() ?: ProtocolConstants.DEFAULT_LISTEN_PORT
+                            onConnectDirect(host, port, passwordInput)
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(vertical = 14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("立即连接", style = MaterialTheme.typography.titleSmall)
+                }
+            }
+        }
+
+        // Recent Connections
+        if (recentConnections.isNotEmpty()) {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(vertical = 12.dp)) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.History,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("最近连接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    }
+                    recentConnections.forEachIndexed { idx, item ->
+                        if (idx > 0) HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        ListItem(
+                            modifier = Modifier.clickable { onSelectRecent(item) },
+                            headlineContent = { Text(item.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            supportingContent = {
+                                Text(
+                                    text = if (item.mode == ConnectionMode.DirectIp) {
+                                        "直连 · ${item.target}:${item.port}"
+                                    } else {
+                                        "设备码 · ${formatDeviceIdDisplay(item.target)}"
+                                    },
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            },
+                            leadingContent = {
+                                Icon(
+                                    imageVector = if (item.mode == ConnectionMode.DirectIp) Icons.Rounded.Lan else Icons.Rounded.Computer,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            },
+                            trailingContent = {
+                                IconButton(onClick = { onRemoveRecent(item.id) }) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除记录")
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LanDiscoveryTab(
+    peers: List<DiscoveredLanPeer>,
+    onSelectPeer: (DiscoveredLanPeer) -> Unit,
+) {
+    if (peers.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(32.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(64.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Rounded.Radar,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                }
+                Text("正在扫描局域网 Windows 主机…", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = "确保手机与 Windows 电脑处于同一 Wi-Fi，且电脑端 Nyan-Desk 已开启「允许被控」。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        items(peers, key = { it.deviceId }) { peer ->
+            Card(
+                onClick = { onSelectPeer(peer) },
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(46.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Rounded.DesktopWindows,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(peer.hostName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "${peer.ipAddress}:${peer.listenPort} · ${peer.monitorCount} 显示器",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "设备码 ${formatDeviceIdDisplay(peer.deviceId)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = "连接")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab(
+    localDeviceId: String,
+    clientName: String,
+    serviceSettings: ServiceSettings,
+    rendezvousStatus: RendezvousStatus,
+    controlPrefs: ControlPreferences,
+    onSaveClientName: (String) -> Unit,
+    onSaveService: (ServiceSettings) -> Unit,
+    onSaveControlPrefs: (ControlPreferences) -> Unit,
+) {
+    var enabled by remember(serviceSettings) { mutableStateOf(serviceSettings.enabled) }
+    var serverHost by remember(serviceSettings) { mutableStateOf(serviceSettings.serverHost) }
+    var signalPort by remember(serviceSettings) { mutableStateOf(serviceSettings.signalPort.toString()) }
+    var stunPrimary by remember(serviceSettings) { mutableStateOf(serviceSettings.stunPrimaryPort.toString()) }
+    var stunSecondary by remember(serviceSettings) { mutableStateOf(serviceSettings.stunSecondaryPort.toString()) }
+    var relayPort by remember(serviceSettings) { mutableStateOf(serviceSettings.relayPort.toString()) }
+    var accessKey by remember(serviceSettings) { mutableStateOf(serviceSettings.accessKey) }
+    var preferP2p by remember(serviceSettings) { mutableStateOf(serviceSettings.preferP2p) }
+    var nameInput by remember(clientName) { mutableStateOf(clientName) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        // Controller Identity Card
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("本机控制端信息", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "当前 Android 客户端为纯远程控制端模式（不开放被控权限）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("控制端识别码", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = formatDeviceIdDisplay(localDeviceId),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = {
+                        nameInput = it
+                        onSaveClientName(it)
+                    },
+                    label = { Text("本机显示名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        // Nyan-Desk-Service Settings Card
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Nyan-Desk-Service 中继与打洞", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = rendezvousStatus.statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+
+                OutlinedTextField(
+                    value = serverHost,
+                    onValueChange = { serverHost = it },
+                    label = { Text("服务器 IP 或域名") },
+                    placeholder = { Text("例如：192.168.1.50 或 desk.example.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = signalPort,
+                        onValueChange = { signalPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("信令端口") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = relayPort,
+                        onValueChange = { relayPort = it.filter(Char::isDigit).take(5) },
+                        label = { Text("中继端口") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = stunPrimary,
+                        onValueChange = { stunPrimary = it.filter(Char::isDigit).take(5) },
+                        label = { Text("STUN 主端口") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = stunSecondary,
+                        onValueChange = { stunSecondary = it.filter(Char::isDigit).take(5) },
+                        label = { Text("STUN 副端口") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                OutlinedTextField(
+                    value = accessKey,
+                    onValueChange = { accessKey = it },
+                    label = { Text("服务端接入密钥 Access Key（可选）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("优先尝试 UDP P2P 打洞直连", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "打洞超时或对称型 NAT 时自动无缝切换加密 TCP 中继",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = preferP2p, onCheckedChange = { preferP2p = it })
+                }
+
+                Button(
+                    onClick = {
+                        onSaveService(
+                            ServiceSettings(
+                                enabled = enabled,
+                                serverHost = serverHost.trim(),
+                                signalPort = signalPort.toIntOrNull() ?: ProtocolConstants.DEFAULT_SIGNAL_PORT,
+                                stunPrimaryPort = stunPrimary.toIntOrNull() ?: ProtocolConstants.DEFAULT_STUN_PRIMARY_PORT,
+                                stunSecondaryPort = stunSecondary.toIntOrNull() ?: ProtocolConstants.DEFAULT_STUN_SECONDARY_PORT,
+                                relayPort = relayPort.toIntOrNull() ?: ProtocolConstants.DEFAULT_RELAY_PORT,
+                                accessKey = accessKey.trim(),
+                                preferP2p = preferP2p,
+                            ),
+                        )
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Save, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("保存并应用服务配置")
+                }
+            }
+        }
+
+        // Video & Touch Preferences Card
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("画面解码与操控偏好", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VideoCodecType.entries.forEach { codec ->
+                        FilterChip(
+                            selected = controlPrefs.preferredCodec == codec,
+                            onClick = { onSaveControlPrefs(controlPrefs.copy(preferredCodec = codec)) },
+                            label = { Text(if (codec == VideoCodecType.H264) "H.264 硬件解码" else "Tile-Delta 兼容") },
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(24, 30, 60).forEach { fps ->
+                        FilterChip(
+                            selected = controlPrefs.targetFps == fps,
+                            onClick = { onSaveControlPrefs(controlPrefs.copy(targetFps = fps)) },
+                            label = { Text("$fps FPS") },
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TouchControlMode.entries.forEach { tm ->
+                        FilterChip(
+                            selected = controlPrefs.touchMode == tm,
+                            onClick = { onSaveControlPrefs(controlPrefs.copy(touchMode = tm)) },
+                            leadingIcon = { Icon(Icons.Rounded.TouchApp, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text(tm.label) },
+                        )
+                    }
+                }
+                Text(
+                    text = controlPrefs.touchMode.desc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("接收远端音频（IMA-ADPCM）")
+                    Switch(
+                        checked = controlPrefs.audioEnabled,
+                        onCheckedChange = { onSaveControlPrefs(controlPrefs.copy(audioEnabled = it)) },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("双向剪贴板同步")
+                    Switch(
+                        checked = controlPrefs.clipboardEnabled,
+                        onCheckedChange = { onSaveControlPrefs(controlPrefs.copy(clipboardEnabled = it)) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickPasswordDialog(
+    title: String,
+    subtitle: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var pw by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = pw,
+                    onValueChange = { pw = it },
+                    label = { Text("输入被控端密码") },
+                    visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { visible = !visible }) {
+                            Icon(
+                                if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = null,
+                            )
+                        }
+                    },
+                    singleLine = true,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(pw) },
+                enabled = pw.isNotEmpty(),
+            ) { Text("连接") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}

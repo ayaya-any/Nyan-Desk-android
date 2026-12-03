@@ -1,0 +1,383 @@
+package com.nyandesk.android
+
+import com.nyandesk.android.core.Aes256GcmCipher
+import com.nyandesk.android.core.AudioFrameMsg
+import com.nyandesk.android.core.AuthResultMsg
+import com.nyandesk.android.core.ClientHelloMsg
+import com.nyandesk.android.core.EcdhP256KeyPair
+import com.nyandesk.android.core.FileTransferAcceptMsg
+import com.nyandesk.android.core.FileTransferChunkMsg
+import com.nyandesk.android.core.FileTransferCompleteMsg
+import com.nyandesk.android.core.FileTransferOfferMsg
+import com.nyandesk.android.core.KeyEventMsg
+import com.nyandesk.android.core.MonitorInfo
+import com.nyandesk.android.core.MouseAction
+import com.nyandesk.android.core.MouseEventMsg
+import com.nyandesk.android.core.MsgType
+import com.nyandesk.android.core.NyanCrypto
+import com.nyandesk.android.core.ProtocolCodec
+import com.nyandesk.android.core.ProtocolConstants
+import com.nyandesk.android.core.QualityPreset
+import com.nyandesk.android.core.ServerHelloMsg
+import com.nyandesk.android.core.SessionConfigMsg
+import com.nyandesk.android.core.SessionPermissions
+import com.nyandesk.android.core.VideoCodecType
+import com.nyandesk.android.core.VideoFrameMsg
+import com.nyandesk.android.media.ImaAdpcmStereoDecoder
+import com.nyandesk.android.media.TileDeltaDecoder
+import com.nyandesk.android.network.ReliableUdpChannel
+import com.nyandesk.android.network.RendezvousClient
+import com.nyandesk.android.network.SecureConnection
+import com.nyandesk.android.network.TcpByteTransport
+import com.nyandesk.android.network.TransportKind
+import com.nyandesk.android.network.UdpEndpoint
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.util.zip.Deflater
+import kotlin.math.PI
+import kotlin.math.sin
+
+class NyanDeskCoreTests {
+
+    @Test
+    fun testEcdhP256AndAes256GcmWireCompatibility() {
+        val server = EcdhP256KeyPair()
+        val client = EcdhP256KeyPair()
+        assertEquals(64, server.publicKeyRaw64.size)
+        assertEquals(64, client.publicKeyRaw64.size)
+
+        val secretA = server.deriveSharedSecret(client.publicKeyRaw64)
+        val secretB = client.deriveSharedSecret(server.publicKeyRaw64)
+        assertEquals(32, secretA.size)
+        assertArrayEquals(secretA, secretB)
+
+        val serverNonce = NyanCrypto.randomBytes(32)
+        val clientNonce = NyanCrypto.randomBytes(32)
+        val keys = NyanCrypto.deriveSessionKeys(secretA, serverNonce, clientNonce)
+        assertEquals(32, keys.c2sKey.size)
+        assertEquals(4, keys.c2sSalt.size)
+        assertEquals(32, keys.s2cKey.size)
+        assertEquals(4, keys.s2cSalt.size)
+        assertEquals(32, keys.authKey.size)
+
+        val pwDigest = NyanCrypto.sha256("test-pass-123".toByteArray(StandardCharsets.UTF_8))
+        val proof1 = NyanCrypto.computeAuthProof(keys.authKey, pwDigest, serverNonce, clientNonce)
+        val proof2 = NyanCrypto.computeAuthProof(keys.authKey, pwDigest, serverNonce, clientNonce)
+        assertTrue(NyanCrypto.constantTimeEqual(proof1, proof2))
+
+        val enc = Aes256GcmCipher(keys.c2sKey, keys.c2sSalt)
+        val dec = Aes256GcmCipher(keys.c2sKey, keys.c2sSalt)
+        val aad = SecureConnection.buildAad(MsgType.VideoFrame.code, 42L)
+        val plain = "Hello Nyan-Desk Android Controller!".toByteArray(StandardCharsets.UTF_8)
+        val cipherAndTag = enc.encrypt(42L, aad, plain)
+        assertEquals(plain.size + 16, cipherAndTag.size)
+        assertArrayEquals(plain, dec.decrypt(42L, aad, cipherAndTag))
+
+        // Tampering must fail GCM tag verification
+        val tampered = cipherAndTag.copyOf()
+        tampered[0] = (tampered[0].toInt() xor 0x01).toByte()
+        var failed = false
+        try {
+            dec.decrypt(42L, aad, tampered)
+        } catch (_: Exception) {
+            failed = true
+        }
+        assertTrue("Tampered ciphertext must fail authentication", failed)
+
+        // Relay handshake binary layout
+        val tok = "0123456789abcdef0123456789abcdef"
+        val hs = RendezvousClient.buildRelayHandshake(isClientRole = true, sessionToken = tok)
+        assertEquals(40, hs.size)
+        assertEquals("NYRL", String(hs, 0, 4, StandardCharsets.US_ASCII))
+        assertEquals(1, hs[4].toInt())
+        assertEquals(1, hs[5].toInt())
+        assertEquals(tok, String(hs, 8, 32, StandardCharsets.US_ASCII))
+    }
+
+    @Test
+    fun testQDataStreamAndProtocolRoundTrip() {
+        val srvHello = ServerHelloMsg(
+            protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+            hostName = "Win11-桌面主机",
+            deviceId = "123456789",
+            serverEcdhPubKey = ByteArray(64) { it.toByte() },
+            serverNonce = ByteArray(32) { (it * 3).toByte() },
+            unattendedSalt = ByteArray(16) { 0x5A },
+            hasUnattendedPassword = true,
+        )
+        val decodedSrv = ProtocolCodec.deserializeServerHello(ProtocolCodec.serializeServerHello(srvHello))
+        assertEquals(srvHello.hostName, decodedSrv.hostName)
+        assertEquals(srvHello.deviceId, decodedSrv.deviceId)
+        assertArrayEquals(srvHello.serverEcdhPubKey, decodedSrv.serverEcdhPubKey)
+        assertTrue(decodedSrv.hasUnattendedPassword)
+
+        val auth = AuthResultMsg(
+            accepted = true,
+            errorMessage = "",
+            permissions = SessionPermissions(allowInput = true, allowClipboard = true, allowFileTransfer = true, allowAudio = false),
+            monitors = listOf(
+                MonitorInfo(0, "\\\\.\\DISPLAY1", 0, 0, 2560, 1440, true, 1.5f),
+                MonitorInfo(1, "\\\\.\\DISPLAY2", 2560, 0, 1920, 1080, false, 1.0f),
+            ),
+            activeMonitor = 1,
+        )
+        val decodedAuth = ProtocolCodec.deserializeAuthResult(ProtocolCodec.serializeAuthResult(auth))
+        assertTrue(decodedAuth.accepted)
+        assertFalse(decodedAuth.permissions.allowAudio)
+        assertEquals(2, decodedAuth.monitors.size)
+        assertEquals(2560, decodedAuth.monitors[0].width)
+        assertEquals(1.5f, decodedAuth.monitors[0].dpiScale, 0.0001f)
+        assertEquals(1, decodedAuth.activeMonitor)
+
+        val cfg = SessionConfigMsg(VideoCodecType.H264, QualityPreset.High, 60, audioEnabled = true, clipboardEnabled = true)
+        assertEquals(cfg, ProtocolCodec.deserializeSessionConfig(ProtocolCodec.serializeSessionConfig(cfg)))
+
+        val vf = VideoFrameMsg(99L, 123456789L, VideoCodecType.H264, 1920, 1080, 0, true, byteArrayOf(0, 0, 0, 1, 0x67, 0x42))
+        val vf2 = ProtocolCodec.deserializeVideoFrame(ProtocolCodec.serializeVideoFrame(vf))
+        assertEquals(vf.frameId, vf2.frameId)
+        assertEquals(vf.width, vf2.width)
+        assertArrayEquals(vf.payload, vf2.payload)
+
+        val af = AudioFrameMsg(7L, 48000, 2, 1, byteArrayOf(1, 2, 3, 4))
+        val af2 = ProtocolCodec.deserializeAudioFrame(ProtocolCodec.serializeAudioFrame(af))
+        assertEquals(af.sampleRate, af2.sampleRate)
+        assertArrayEquals(af.payload, af2.payload)
+
+        val mouse = MouseEventMsg(MouseAction.WheelVertical, 0.25, 0.75, -120)
+        assertEquals(mouse, ProtocolCodec.deserializeMouseEvent(ProtocolCodec.serializeMouseEvent(mouse)))
+
+        val key = KeyEventMsg(virtualKey = 0x41, scanCode = 0, isDown = true, isExtended = false)
+        assertEquals(key, ProtocolCodec.deserializeKeyEvent(ProtocolCodec.serializeKeyEvent(key)))
+
+        val offer = FileTransferOfferMsg(12L, true, "C:\\Users\\test.txt", "test.txt", 4096L)
+        assertEquals(offer, ProtocolCodec.deserializeFileTransferOffer(ProtocolCodec.serializeFileTransferOffer(offer)))
+        val accept = FileTransferAcceptMsg(12L, true, "C:\\Users\\test.txt", 4096L, "")
+        assertEquals(accept, ProtocolCodec.deserializeFileTransferAccept(ProtocolCodec.serializeFileTransferAccept(accept)))
+        val chunk = FileTransferChunkMsg(12L, 0L, ByteArray(128) { it.toByte() })
+        val chunk2 = ProtocolCodec.deserializeFileTransferChunk(ProtocolCodec.serializeFileTransferChunk(chunk))
+        assertArrayEquals(chunk.data, chunk2.data)
+        val comp = FileTransferCompleteMsg(12L, true, ByteArray(32) { 0x11 }, "")
+        val comp2 = ProtocolCodec.deserializeFileTransferComplete(ProtocolCodec.serializeFileTransferComplete(comp))
+        assertArrayEquals(comp.sha256, comp2.sha256)
+    }
+
+    @Test
+    fun testImaAdpcmStereoCodecRoundTrip() {
+        val frames = 960
+        val pcm = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            pcm[i * 2] = (sin(2.0 * PI * 440.0 * i / 48000.0) * 16000.0).toInt().toShort()
+            pcm[i * 2 + 1] = (sin(2.0 * PI * 880.0 * i / 48000.0) * 14000.0).toInt().toShort()
+        }
+        val encoded = ImaAdpcmStereoDecoder.encode(pcm)
+        assertEquals(12 + (frames - 1), encoded.size) // 12-byte MSVC padded header + stereo nibbles
+        val decoded = ImaAdpcmStereoDecoder.decode(encoded)
+        assertNotNull(decoded)
+        assertEquals(pcm.size, decoded!!.size)
+        assertEquals(pcm[0], decoded[0])
+        assertEquals(pcm[1], decoded[1])
+
+        // Check steady-state RMS error (after initial 24-frame step-index adaptation)
+        var sumSq = 0.0
+        var count = 0
+        for (i in 48 until pcm.size) {
+            val diff = (pcm[i].toInt() - decoded[i].toInt()).toDouble()
+            sumSq += diff * diff
+            count++
+        }
+        val rms = kotlin.math.sqrt(sumSq / count)
+        assertTrue("ADPCM steady-state RMS too high: $rms", rms < 500.0)
+    }
+
+    @Test
+    fun testTileDeltaQUncompress() {
+        val original = ByteArray(16 * 16 * 4) { ((it * 37) and 0xFF).toByte() }
+        val deflater = Deflater(4)
+        deflater.setInput(original)
+        deflater.finish()
+        val zlibBuf = ByteArray(original.size * 2)
+        val compressedLen = deflater.deflate(zlibBuf)
+        deflater.end()
+
+        val qCompressed = ByteArray(4 + compressedLen)
+        ByteBuffer.wrap(qCompressed, 0, 4).order(ByteOrder.BIG_ENDIAN).putInt(original.size)
+        System.arraycopy(zlibBuf, 0, qCompressed, 4, compressedLen)
+
+        val restored = TileDeltaDecoder.qUncompress(qCompressed)
+        assertNotNull(restored)
+        assertArrayEquals(original, restored)
+    }
+
+    @Test
+    fun testReliableUdpChannelPunchAndOrderedStream() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val chA = ReliableUdpChannel()
+        val chB = ReliableUdpChannel()
+        try {
+            val localhost = InetAddress.getByName("127.0.0.1")
+            val token = "fedcba9876543210fedcba9876543210"
+
+            val punchA = async(Dispatchers.IO) { chA.punch(ioScope, token, listOf(UdpEndpoint(localhost, chB.localPort)), 3000) }
+            val punchB = async(Dispatchers.IO) { chB.punch(ioScope, token, listOf(UdpEndpoint(localhost, chA.localPort)), 3000) }
+
+            assertTrue("Channel A punch should succeed", punchA.await())
+            assertTrue("Channel B punch should succeed", punchB.await())
+
+            val payload = ByteArray(64 * 1024) { ((it * 13) and 0xFF).toByte() }
+            val receivedB = ByteArrayOutputStream()
+            val doneB = CompletableDeferred<ByteArray>()
+
+            chB.startReading(
+                scope = ioScope,
+                onData = { chunk ->
+                    receivedB.write(chunk)
+                    if (receivedB.size() >= payload.size) {
+                        doneB.complete(receivedB.toByteArray())
+                    }
+                },
+                onClosed = {},
+                onError = {},
+            )
+            chA.startReading(ioScope, onData = {}, onClosed = {}, onError = {})
+
+            assertTrue(chA.write(payload))
+            val got = withTimeout(5000L) { doneB.await() }
+            assertArrayEquals(payload, got)
+        } finally {
+            chA.close()
+            chB.close()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun testSecureConnectionLoopbackEcdhEncryptedExchange() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val acceptDeferred = async(Dispatchers.IO) { serverSocket.accept() }
+        val clientRaw = Socket("127.0.0.1", serverSocket.localPort)
+        val serverRaw = acceptDeferred.await()
+        serverSocket.close()
+
+        val serverConn = SecureConnection(TcpByteTransport(serverRaw, TransportKind.DirectTcp))
+        val clientConn = SecureConnection(TcpByteTransport(clientRaw, TransportKind.DirectTcp))
+
+        try {
+            val serverEcdh = EcdhP256KeyPair()
+            val serverNonce = NyanCrypto.randomBytes(32)
+            val gotEncryptedMouse = CompletableDeferred<MouseEventMsg>()
+
+            serverConn.start(
+                scope = ioScope,
+                onMessage = { type, payload ->
+                    when (type) {
+                        MsgType.ClientHello -> {
+                            val cli = ProtocolCodec.deserializeClientHello(payload)
+                            val shared = serverEcdh.deriveSharedSecret(cli.clientEcdhPubKey)
+                            val keys = NyanCrypto.deriveSessionKeys(shared, serverNonce, cli.clientNonce)
+                            val expectedPw = NyanCrypto.sha256("nyan-pass".toByteArray(StandardCharsets.UTF_8))
+                            val expectedProof = NyanCrypto.computeAuthProof(keys.authKey, expectedPw, serverNonce, cli.clientNonce)
+                            assertTrue(NyanCrypto.constantTimeEqual(expectedProof, cli.tempPasswordProof))
+                            serverConn.sendMessage(MsgType.AuthResult, ProtocolCodec.serializeAuthResult(AuthResultMsg(accepted = true)))
+                            serverConn.enableEncryption(keys.s2cKey, keys.s2cSalt, keys.c2sKey, keys.c2sSalt)
+                        }
+
+                        MsgType.MouseEvent -> {
+                            gotEncryptedMouse.complete(ProtocolCodec.deserializeMouseEvent(payload))
+                        }
+
+                        else -> Unit
+                    }
+                },
+                onDisconnected = {},
+                onError = {},
+            )
+
+            var clientPendingKeys: com.nyandesk.android.core.SessionKeys? = null
+            clientConn.start(
+                scope = ioScope,
+                onMessage = { type, payload ->
+                    when (type) {
+                        MsgType.ServerHello -> {
+                            val srv = ProtocolCodec.deserializeServerHello(payload)
+                            val cliEcdh = EcdhP256KeyPair()
+                            val cliNonce = NyanCrypto.randomBytes(32)
+                            val shared = cliEcdh.deriveSharedSecret(srv.serverEcdhPubKey)
+                            val keys = NyanCrypto.deriveSessionKeys(shared, srv.serverNonce, cliNonce)
+                            clientPendingKeys = keys
+                            val pwDigest = NyanCrypto.sha256("nyan-pass".toByteArray(StandardCharsets.UTF_8))
+                            val proof = NyanCrypto.computeAuthProof(keys.authKey, pwDigest, srv.serverNonce, cliNonce)
+                            clientConn.sendMessage(
+                                MsgType.ClientHello,
+                                ProtocolCodec.serializeClientHello(
+                                    ClientHelloMsg(
+                                        clientName = "AndroidUnit",
+                                        deviceId = "987654321",
+                                        clientEcdhPubKey = cliEcdh.publicKeyRaw64,
+                                        clientNonce = cliNonce,
+                                        tempPasswordProof = proof,
+                                    ),
+                                ),
+                            )
+                        }
+
+                        MsgType.AuthResult -> {
+                            val res = ProtocolCodec.deserializeAuthResult(payload)
+                            assertTrue(res.accepted)
+                            val k = clientPendingKeys!!
+                            clientConn.enableEncryption(k.c2sKey, k.c2sSalt, k.s2cKey, k.s2cSalt)
+                            clientConn.sendMessage(
+                                MsgType.MouseEvent,
+                                ProtocolCodec.serializeMouseEvent(MouseEventMsg(MouseAction.LeftDown, 0.42, 0.84, 0)),
+                            )
+                        }
+
+                        else -> Unit
+                    }
+                },
+                onDisconnected = {},
+                onError = {},
+            )
+
+            serverConn.sendMessage(
+                MsgType.ServerHello,
+                ProtocolCodec.serializeServerHello(
+                    ServerHelloMsg(
+                        hostName = "HostPC",
+                        deviceId = "111222333",
+                        serverEcdhPubKey = serverEcdh.publicKeyRaw64,
+                        serverNonce = serverNonce,
+                    ),
+                ),
+            )
+
+            val mouse = withTimeout(5000L) { gotEncryptedMouse.await() }
+            assertEquals(MouseAction.LeftDown, mouse.action)
+            assertEquals(0.42, mouse.normX, 0.0001)
+            assertEquals(0.84, mouse.normY, 0.0001)
+        } finally {
+            clientConn.close()
+            serverConn.close()
+            ioScope.cancel()
+        }
+    }
+}

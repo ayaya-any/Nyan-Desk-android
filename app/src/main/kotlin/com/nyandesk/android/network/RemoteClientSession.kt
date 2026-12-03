@@ -1,0 +1,695 @@
+package com.nyandesk.android.network
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.view.Surface
+import com.nyandesk.android.core.ClientHelloMsg
+import com.nyandesk.android.core.EcdhP256KeyPair
+import com.nyandesk.android.core.KeyEventMsg
+import com.nyandesk.android.core.MonitorInfo
+import com.nyandesk.android.core.MouseAction
+import com.nyandesk.android.core.MouseEventMsg
+import com.nyandesk.android.core.MsgType
+import com.nyandesk.android.core.NyanCrypto
+import com.nyandesk.android.core.ProtocolCodec
+import com.nyandesk.android.core.ProtocolConstants
+import com.nyandesk.android.core.SessionConfigMsg
+import com.nyandesk.android.core.SessionKeys
+import com.nyandesk.android.core.SessionPermissions
+import com.nyandesk.android.core.SpecialKeyAction
+import com.nyandesk.android.core.VideoCodecType
+import com.nyandesk.android.core.WindowsKeyCodes
+import com.nyandesk.android.media.AudioPlaybackEngine
+import com.nyandesk.android.media.H264HardwareDecoder
+import com.nyandesk.android.media.ImaAdpcmStereoDecoder
+import com.nyandesk.android.media.TileDeltaDecoder
+import com.nyandesk.android.transfer.RemoteBrowserState
+import com.nyandesk.android.transfer.RemoteFileController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+enum class SessionPhase {
+    Idle,
+    Connecting,
+    Authenticating,
+    Connected,
+    Failed,
+    Disconnected,
+}
+
+data class SessionStats(
+    val rttMs: Int = 0,
+    val fps: Int = 0,
+    val mbps: Double = 0.0,
+    val codecName: String = "等待画面",
+    val transportLabel: String = "",
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+)
+
+data class SessionUiState(
+    val phase: SessionPhase = SessionPhase.Idle,
+    val statusText: String = "",
+    val errorText: String? = null,
+    val remoteHostName: String = "",
+    val remoteDeviceId: String = "",
+    val permissions: SessionPermissions = SessionPermissions(),
+    val monitors: List<MonitorInfo> = emptyList(),
+    val activeMonitor: Int = 0,
+    val config: SessionConfigMsg = SessionConfigMsg(),
+    val activeVideoCodec: VideoCodecType = VideoCodecType.H264,
+    val stats: SessionStats = SessionStats(),
+    val audioMuted: Boolean = false,
+)
+
+/**
+ * Full remote-control client session engine (Controller-only).
+ * Handles Direct TCP & Rendezvous (P2P UDP / TCP Relay), ECDH-P256 + AES-256-GCM handshake,
+ * hardware H.264 / Tile-Delta decoding, IMA-ADPCM audio playback, input, clipboard, and files.
+ */
+class RemoteClientSession(
+    private val context: Context,
+    private val clientNameProvider: () -> String,
+    private val clientDeviceIdProvider: () -> String,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _uiState = MutableStateFlow(SessionUiState())
+    val uiState: StateFlow<SessionUiState> = _uiState.asStateFlow()
+
+    private val _tileBitmap = MutableStateFlow<Bitmap?>(null)
+    val tileBitmap: StateFlow<Bitmap?> = _tileBitmap.asStateFlow()
+
+    private val _fileBrowserState = MutableStateFlow(RemoteBrowserState())
+    val fileBrowserState: StateFlow<RemoteBrowserState> = _fileBrowserState.asStateFlow()
+
+    private var connection: SecureConnection? = null
+    private var fileController: RemoteFileController? = null
+    private var fileForwardJob: Job? = null
+    private var connectJob: Job? = null
+    private var pingJob: Job? = null
+    private var statsJob: Job? = null
+
+    private var ecdh: EcdhP256KeyPair? = null
+    private var pendingKeys: SessionKeys? = null
+    private var password: String = ""
+    private var config: SessionConfigMsg = SessionConfigMsg()
+
+    private val manualDisconnect = AtomicBoolean(false)
+    @Volatile
+    private var authenticated = false
+
+    private val framesThisSecond = AtomicInteger(0)
+    @Volatile
+    private var lastRttMs = 0
+    @Volatile
+    private var lastRxBytes = 0L
+    @Volatile
+    private var lastVideoW = 0
+    @Volatile
+    private var lastVideoH = 0
+    @Volatile
+    private var lastCodecName = "等待画面"
+    @Volatile
+    private var lastClipboardHash = ByteArray(0)
+
+    private val tileDecoder = TileDeltaDecoder()
+    private val audioEngine = AudioPlaybackEngine()
+    private val h264Decoder = H264HardwareDecoder(
+        onNeedKeyframe = { requestKeyframe() },
+        onHardwareFailure = { reason ->
+            // Gracefully fall back to Tile-Delta if hardware H.264 fails on this device
+            if (authenticated && config.preferredCodec == VideoCodecType.H264) {
+                updateSessionConfig(config.copy(preferredCodec = VideoCodecType.TileDelta))
+                _uiState.value = _uiState.value.copy(
+                    statusText = "H.264 硬解不可用($reason)，已自动切换 Tile-Delta",
+                )
+            }
+        },
+    )
+
+    fun attachVideoSurface(surface: Surface?) {
+        h264Decoder.attachSurface(surface)
+    }
+
+    fun connectDirect(
+        host: String,
+        port: Int,
+        password: String,
+        initialConfig: SessionConfigMsg,
+    ) {
+        disconnect(silent = true)
+        manualDisconnect.set(false)
+        this.password = password
+        this.config = initialConfig
+        _uiState.value = SessionUiState(
+            phase = SessionPhase.Connecting,
+            statusText = "正在直连 $host:$port ...",
+            config = initialConfig,
+            activeVideoCodec = initialConfig.preferredCodec,
+        )
+
+        connectJob = scope.launch {
+            try {
+                val transport = TcpByteTransport.connect(host.trim(), port)
+                attachAndStart(transport)
+            } catch (e: Exception) {
+                if (!manualDisconnect.get()) {
+                    failSession("直连失败: ${e.message ?: "无法连接到目标主机"}")
+                }
+            }
+        }
+    }
+
+    fun connectViaRendezvous(
+        rendezvous: RendezvousClient,
+        targetDeviceId: String,
+        password: String,
+        initialConfig: SessionConfigMsg,
+        preferP2p: Boolean,
+    ) {
+        disconnect(silent = true)
+        manualDisconnect.set(false)
+        this.password = password
+        this.config = initialConfig
+        _uiState.value = SessionUiState(
+            phase = SessionPhase.Connecting,
+            statusText = "正在通过中继服务查找设备 $targetDeviceId ...",
+            config = initialConfig,
+            activeVideoCodec = initialConfig.preferredCodec,
+        )
+
+        connectJob = scope.launch {
+            try {
+                val transport = rendezvous.connectToDevice(
+                    targetDeviceId = targetDeviceId,
+                    preferP2p = preferP2p,
+                    onStatus = { status ->
+                        if (!manualDisconnect.get() && _uiState.value.phase == SessionPhase.Connecting) {
+                            _uiState.value = _uiState.value.copy(statusText = status)
+                        }
+                    },
+                )
+                attachAndStart(transport)
+            } catch (e: Exception) {
+                if (!manualDisconnect.get()) {
+                    failSession(e.message ?: "通过中继服务连接失败")
+                }
+            }
+        }
+    }
+
+    fun disconnect(silent: Boolean = false) {
+        manualDisconnect.set(true)
+        connectJob?.cancel()
+        connectJob = null
+        pingJob?.cancel()
+        pingJob = null
+        statsJob?.cancel()
+        statsJob = null
+        fileForwardJob?.cancel()
+        fileForwardJob = null
+
+        val conn = connection
+        connection = null
+        if (conn != null) {
+            if (authenticated && conn.isOpen) {
+                runCatching { conn.sendMessage(MsgType.Disconnect) }
+            }
+            conn.close()
+        }
+
+        fileController?.close()
+        fileController = null
+        _fileBrowserState.value = RemoteBrowserState()
+
+        authenticated = false
+        ecdh = null
+        pendingKeys = null
+        audioEngine.stop()
+        h264Decoder.reset()
+        tileDecoder.reset()
+        _tileBitmap.value = null
+
+        if (!silent) {
+            _uiState.value = _uiState.value.copy(
+                phase = SessionPhase.Disconnected,
+                statusText = "已断开远程连接",
+            )
+        }
+    }
+
+    fun destroy() {
+        disconnect(silent = true)
+        h264Decoder.release()
+        scope.cancel()
+    }
+
+    fun updateSessionConfig(newCfg: SessionConfigMsg) {
+        config = newCfg
+        if (!newCfg.audioEnabled) {
+            audioEngine.stop()
+        }
+        _uiState.value = _uiState.value.copy(config = newCfg)
+        if (authenticated) {
+            scope.launch {
+                connection?.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(newCfg))
+            }
+        }
+    }
+
+    fun setAudioMuted(muted: Boolean) {
+        audioEngine.muted = muted
+        _uiState.value = _uiState.value.copy(audioMuted = muted)
+    }
+
+    fun switchMonitor(index: Int) {
+        if (!authenticated) return
+        _uiState.value = _uiState.value.copy(activeMonitor = index)
+        scope.launch {
+            connection?.sendMessage(MsgType.SwitchMonitor, ProtocolCodec.serializeSwitchMonitor(index))
+        }
+    }
+
+    fun requestKeyframe() {
+        if (!authenticated) return
+        scope.launch {
+            connection?.sendMessage(MsgType.RequestKeyframe)
+        }
+    }
+
+    fun sendMouse(action: MouseAction, normX: Double, normY: Double, wheelDelta: Int = 0) {
+        if (!authenticated || !_uiState.value.permissions.allowInput) return
+        val msg = MouseEventMsg(
+            action = action,
+            normX = normX.coerceIn(0.0, 1.0),
+            normY = normY.coerceIn(0.0, 1.0),
+            wheelDelta = wheelDelta,
+        )
+        scope.launch {
+            connection?.sendMessage(MsgType.MouseEvent, ProtocolCodec.serializeMouseEvent(msg))
+        }
+    }
+
+    fun sendKey(virtualKey: Int, isDown: Boolean, isExtended: Boolean = false, scanCode: Int = 0) {
+        if (!authenticated || !_uiState.value.permissions.allowInput) return
+        val msg = KeyEventMsg(virtualKey = virtualKey, scanCode = scanCode, isDown = isDown, isExtended = isExtended)
+        scope.launch {
+            connection?.sendMessage(MsgType.KeyEvent, ProtocolCodec.serializeKeyEvent(msg))
+        }
+    }
+
+    fun sendKeyTap(virtualKey: Int, isExtended: Boolean = false) {
+        if (!authenticated || !_uiState.value.permissions.allowInput) return
+        scope.launch {
+            connection?.sendMessage(
+                MsgType.KeyEvent,
+                ProtocolCodec.serializeKeyEvent(KeyEventMsg(virtualKey, 0, isDown = true, isExtended = isExtended)),
+            )
+            connection?.sendMessage(
+                MsgType.KeyEvent,
+                ProtocolCodec.serializeKeyEvent(KeyEventMsg(virtualKey, 0, isDown = false, isExtended = isExtended)),
+            )
+        }
+    }
+
+    fun sendKeyCombo(vararg vks: Int) {
+        if (!authenticated || !_uiState.value.permissions.allowInput || vks.isEmpty()) return
+        scope.launch {
+            for (vk in vks) {
+                connection?.sendMessage(
+                    MsgType.KeyEvent,
+                    ProtocolCodec.serializeKeyEvent(KeyEventMsg(vk, 0, isDown = true, isExtended = false)),
+                )
+            }
+            for (vk in vks.reversed()) {
+                connection?.sendMessage(
+                    MsgType.KeyEvent,
+                    ProtocolCodec.serializeKeyEvent(KeyEventMsg(vk, 0, isDown = false, isExtended = false)),
+                )
+            }
+        }
+    }
+
+    /**
+     * Types arbitrary text onto the Windows desktop:
+     * - Pure ASCII uses direct VK keystrokes.
+     * - Non-ASCII (e.g., Chinese/emoji) syncs to remote clipboard and sends Ctrl+V seamlessly!
+     */
+    fun sendText(text: String) {
+        if (!authenticated || text.isEmpty()) return
+        val allAsciiMapped = text.all { WindowsKeyCodes.mapAsciiChar(it) != null }
+        scope.launch {
+            if (allAsciiMapped) {
+                for (ch in text) {
+                    val mapped = WindowsKeyCodes.mapAsciiChar(ch) ?: continue
+                    if (mapped.needShift) {
+                        connection?.sendMessage(
+                            MsgType.KeyEvent,
+                            ProtocolCodec.serializeKeyEvent(KeyEventMsg(WindowsKeyCodes.VK_SHIFT, 0, true, false)),
+                        )
+                    }
+                    connection?.sendMessage(
+                        MsgType.KeyEvent,
+                        ProtocolCodec.serializeKeyEvent(KeyEventMsg(mapped.vk, 0, true, mapped.isExtended)),
+                    )
+                    connection?.sendMessage(
+                        MsgType.KeyEvent,
+                        ProtocolCodec.serializeKeyEvent(KeyEventMsg(mapped.vk, 0, false, mapped.isExtended)),
+                    )
+                    if (mapped.needShift) {
+                        connection?.sendMessage(
+                            MsgType.KeyEvent,
+                            ProtocolCodec.serializeKeyEvent(KeyEventMsg(WindowsKeyCodes.VK_SHIFT, 0, false, false)),
+                        )
+                    }
+                }
+            } else if (_uiState.value.permissions.allowClipboard) {
+                val utf8 = text.toByteArray(StandardCharsets.UTF_8)
+                lastClipboardHash = NyanCrypto.sha256(utf8)
+                connection?.sendMessage(MsgType.ClipboardText, utf8)
+                delay(60)
+                sendKeyCombo(WindowsKeyCodes.VK_CONTROL, 'V'.code)
+            }
+        }
+    }
+
+    fun sendSpecialAction(action: SpecialKeyAction) {
+        if (!authenticated || !_uiState.value.permissions.allowInput) return
+        scope.launch {
+            connection?.sendMessage(MsgType.SpecialAction, ProtocolCodec.serializeSpecialAction(action))
+        }
+    }
+
+    fun pushLocalClipboard() {
+        if (!authenticated || !_uiState.value.permissions.allowClipboard) return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: return
+        if (text.isEmpty() || text.length > 1024 * 1024) return
+        val utf8 = text.toByteArray(StandardCharsets.UTF_8)
+        lastClipboardHash = NyanCrypto.sha256(utf8)
+        scope.launch {
+            connection?.sendMessage(MsgType.ClipboardText, utf8)
+        }
+    }
+
+    fun fileBrowser(): RemoteFileController? = fileController
+
+    private fun attachAndStart(transport: ByteTransport) {
+        val conn = SecureConnection(transport)
+        connection = conn
+
+        val fc = RemoteFileController(context, scope) { type, payload ->
+            conn.sendMessage(type, payload)
+        }
+        fileController = fc
+        fileForwardJob = scope.launch {
+            fc.state.collect { _fileBrowserState.value = it }
+        }
+
+        _uiState.value = _uiState.value.copy(
+            phase = SessionPhase.Authenticating,
+            statusText = "已建立 ${conn.transportLabel} 通道，正在进行 ECDH-P256 安全握手...",
+        )
+
+        conn.start(
+            scope = scope,
+            onMessage = { type, payload -> handleMessage(type, payload) },
+            onDisconnected = {
+                val wasAuth = authenticated
+                authenticated = false
+                pingJob?.cancel()
+                statsJob?.cancel()
+                audioEngine.stop()
+                if (!manualDisconnect.get()) {
+                    _uiState.value = _uiState.value.copy(
+                        phase = if (wasAuth) SessionPhase.Disconnected else SessionPhase.Failed,
+                        statusText = if (wasAuth) "与远端主机的连接已断开" else "连接在握手完成前断开",
+                        errorText = if (wasAuth) null else "连接在握手完成前断开",
+                    )
+                }
+            },
+            onError = { err ->
+                if (!authenticated && !manualDisconnect.get()) {
+                    failSession(err)
+                }
+            },
+        )
+    }
+
+    private fun handleMessage(type: MsgType, payload: ByteArray) {
+        if (!authenticated) {
+            when (type) {
+                MsgType.ServerHello -> handleServerHello(payload)
+                MsgType.AuthResult -> handleAuthResult(payload)
+                else -> Unit
+            }
+            return
+        }
+
+        when (type) {
+            MsgType.Pong -> {
+                val sentMs = runCatching { ProtocolCodec.deserializePong(payload) }.getOrNull() ?: return
+                lastRttMs = (System.currentTimeMillis() - sentMs).coerceAtLeast(0L).toInt()
+            }
+
+            MsgType.VideoFrame -> handleVideoFrame(payload)
+
+            MsgType.AudioFrame -> handleAudioFrame(payload)
+
+            MsgType.MonitorList -> {
+                val (mons, active) = runCatching { ProtocolCodec.deserializeMonitorList(payload) }.getOrNull() ?: return
+                _uiState.value = _uiState.value.copy(monitors = mons, activeMonitor = active)
+            }
+
+            MsgType.ClipboardText -> {
+                if (!config.clipboardEnabled) return
+                val hash = NyanCrypto.sha256(payload)
+                if (hash.contentEquals(lastClipboardHash)) return
+                lastClipboardHash = hash
+                val text = String(payload, StandardCharsets.UTF_8)
+                runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Nyan-Desk", text))
+                }
+            }
+
+            MsgType.Disconnect -> {
+                val reason = String(payload, StandardCharsets.UTF_8).ifBlank { "远端主机已主动断开连接" }
+                manualDisconnect.set(true)
+                disconnect(silent = true)
+                _uiState.value = _uiState.value.copy(
+                    phase = SessionPhase.Disconnected,
+                    statusText = reason,
+                )
+            }
+
+            MsgType.FileListRequest,
+            MsgType.FileListResponse,
+            MsgType.FileMkdirRequest,
+            MsgType.FileMkdirResponse,
+            MsgType.FileTransferOffer,
+            MsgType.FileTransferAccept,
+            MsgType.FileTransferChunk,
+            MsgType.FileTransferComplete,
+            MsgType.FileTransferCancel,
+            -> fileController?.handleMessage(type, payload)
+
+            else -> Unit
+        }
+    }
+
+    private fun handleServerHello(payload: ByteArray) {
+        val srv = runCatching { ProtocolCodec.deserializeServerHello(payload) }.getOrNull()
+        if (srv == null) {
+            failSession("服务端握手消息损坏")
+            return
+        }
+        if (srv.protocolVersion != ProtocolConstants.PROTOCOL_VERSION) {
+            failSession("远端协议版本不匹配 (v${srv.protocolVersion})")
+            return
+        }
+
+        val pair = runCatching { EcdhP256KeyPair() }.getOrNull()
+        if (pair == null) {
+            failSession("本地 ECDH-P256 密钥初始化失败")
+            return
+        }
+        ecdh = pair
+
+        val sharedSecret = runCatching { pair.deriveSharedSecret(srv.serverEcdhPubKey) }.getOrNull()
+        val clientNonce = NyanCrypto.randomBytes(32)
+        if (sharedSecret == null || sharedSecret.size != 32) {
+            failSession("ECDH 密钥协商失败")
+            return
+        }
+
+        val keys = NyanCrypto.deriveSessionKeys(sharedSecret, srv.serverNonce, clientNonce)
+        pendingKeys = keys
+
+        val tempDigest = NyanCrypto.sha256(password.toByteArray(StandardCharsets.UTF_8))
+        val tempProof = NyanCrypto.computeAuthProof(keys.authKey, tempDigest, srv.serverNonce, clientNonce)
+        val unattProof = if (srv.hasUnattendedPassword && srv.unattendedSalt.isNotEmpty()) {
+            val unattDigest = NyanCrypto.hashPassword(password, srv.unattendedSalt)
+            NyanCrypto.computeAuthProof(keys.authKey, unattDigest, srv.serverNonce, clientNonce)
+        } else {
+            ByteArray(0)
+        }
+
+        val cli = ClientHelloMsg(
+            protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+            clientName = clientNameProvider(),
+            deviceId = clientDeviceIdProvider(),
+            clientEcdhPubKey = pair.publicKeyRaw64,
+            clientNonce = clientNonce,
+            tempPasswordProof = tempProof,
+            unattendedProof = unattProof,
+        )
+
+        _uiState.value = _uiState.value.copy(
+            remoteHostName = srv.hostName,
+            remoteDeviceId = srv.deviceId,
+            statusText = "正在验证访问密码...",
+        )
+        connection?.sendMessage(MsgType.ClientHello, ProtocolCodec.serializeClientHello(cli))
+    }
+
+    private fun handleAuthResult(payload: ByteArray) {
+        val res = runCatching { ProtocolCodec.deserializeAuthResult(payload) }.getOrNull()
+        if (res == null) {
+            failSession("鉴权响应解析失败")
+            return
+        }
+        if (!res.accepted) {
+            failSession(res.errorMessage.ifBlank { "密码错误或被控端拒绝连接" })
+            return
+        }
+
+        val keys = pendingKeys
+        val conn = connection
+        if (keys == null || conn == null) {
+            failSession("会话密钥未就绪")
+            return
+        }
+
+        conn.enableEncryption(
+            sendKey32 = keys.c2sKey,
+            sendSalt4 = keys.c2sSalt,
+            recvKey32 = keys.s2cKey,
+            recvSalt4 = keys.s2cSalt,
+        )
+
+        authenticated = true
+        lastRxBytes = conn.totalBytesReceived
+        _uiState.value = _uiState.value.copy(
+            phase = SessionPhase.Connected,
+            statusText = "已安全连接 (${conn.transportLabel})",
+            errorText = null,
+            permissions = res.permissions,
+            monitors = res.monitors,
+            activeMonitor = res.activeMonitor,
+        )
+
+        // Immediately send SessionConfig over encrypted channel
+        conn.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(config))
+        startBackgroundTimers()
+    }
+
+    private fun handleVideoFrame(payload: ByteArray) {
+        val vf = runCatching { ProtocolCodec.deserializeVideoFrame(payload) }.getOrNull() ?: return
+        lastVideoW = vf.width
+        lastVideoH = vf.height
+        lastCodecName = vf.codec.label
+
+        if (_uiState.value.activeVideoCodec != vf.codec) {
+            _uiState.value = _uiState.value.copy(activeVideoCodec = vf.codec)
+        }
+
+        when (vf.codec) {
+            VideoCodecType.H264 -> {
+                if (h264Decoder.decode(vf)) {
+                    framesThisSecond.incrementAndGet()
+                }
+            }
+
+            VideoCodecType.TileDelta -> {
+                val bmp = tileDecoder.decode(vf)
+                if (bmp != null) {
+                    framesThisSecond.incrementAndGet()
+                    _tileBitmap.value = bmp
+                }
+            }
+        }
+    }
+
+    private fun handleAudioFrame(payload: ByteArray) {
+        if (!config.audioEnabled || audioEngine.muted) return
+        val af = runCatching { ProtocolCodec.deserializeAudioFrame(payload) }.getOrNull() ?: return
+        when (af.codec) {
+            1 -> {
+                val pcm = ImaAdpcmStereoDecoder.decode(af.payload)
+                if (pcm != null) {
+                    audioEngine.playPcm16(pcm, af.sampleRate, af.channels)
+                }
+            }
+            0 -> audioEngine.playRawPcm16Le(af.payload, af.sampleRate, af.channels)
+        }
+    }
+
+    private fun startBackgroundTimers() {
+        pingJob?.cancel()
+        pingJob = scope.launch {
+            while (isActive && authenticated) {
+                connection?.sendMessage(MsgType.Ping, ProtocolCodec.serializePing(System.currentTimeMillis()))
+                delay(2000)
+            }
+        }
+
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            while (isActive && authenticated) {
+                delay(1000)
+                val conn = connection ?: break
+                val rxNow = conn.totalBytesReceived
+                val delta = (rxNow - lastRxBytes).coerceAtLeast(0L)
+                lastRxBytes = rxNow
+                val fps = framesThisSecond.getAndSet(0)
+                val mbps = (delta * 8.0) / 1_000_000.0
+                _uiState.value = _uiState.value.copy(
+                    stats = SessionStats(
+                        rttMs = lastRttMs,
+                        fps = fps,
+                        mbps = mbps,
+                        codecName = lastCodecName,
+                        transportLabel = conn.transportLabel,
+                        videoWidth = lastVideoW,
+                        videoHeight = lastVideoH,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun failSession(message: String) {
+        disconnect(silent = true)
+        _uiState.value = _uiState.value.copy(
+            phase = SessionPhase.Failed,
+            statusText = message,
+            errorText = message,
+        )
+    }
+}

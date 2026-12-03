@@ -1,0 +1,611 @@
+package com.nyandesk.android.network
+
+import com.nyandesk.android.core.NatType
+import com.nyandesk.android.core.NyanCrypto
+import com.nyandesk.android.core.ServiceSettings
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicLong
+
+data class RendezvousStatus(
+    val enabled: Boolean = false,
+    val registered: Boolean = false,
+    val statusText: String = "未启用中继服务",
+    val natType: NatType = NatType.Unknown,
+    val observedIp: String = "",
+    val publicUdpAddr: String = "",
+)
+
+/**
+ * Controller-only Rendezvous / Signaling + Dual-port UDP STUN + P2P/Relay connector
+ * for `Nyan-Desk-Service`.
+ *
+ * Registers with `host_enabled = false` because Android only performs remote control.
+ */
+class RendezvousClient(
+    private val scope: CoroutineScope,
+    private val deviceIdProvider: () -> String,
+    private val clientNameProvider: () -> String,
+) {
+    private val _status = MutableStateFlow(RendezvousStatus())
+    val status: StateFlow<RendezvousStatus> = _status.asStateFlow()
+
+    @Volatile
+    private var settings = ServiceSettings()
+
+    @Volatile
+    private var running = false
+
+    private var connectionLoopJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var stunRecvJob: Job? = null
+
+    private val sendLock = Any()
+    @Volatile
+    private var signalSocket: Socket? = null
+    @Volatile
+    private var signalOut: DataOutputStream? = null
+
+    private val warmUdpLock = Any()
+    @Volatile
+    private var warmUdp: DatagramSocket? = null
+    private val nextTxId = AtomicLong(1L)
+    @Volatile
+    private var txPrimary = 0L
+    @Volatile
+    private var txSecondary = 0L
+    @Volatile
+    private var primaryMapped = ""
+    @Volatile
+    private var secondaryMapped = ""
+    @Volatile
+    private var publicUdpAddr = ""
+    @Volatile
+    private var natType = NatType.Unknown
+    @Volatile
+    private var resolvedServerAddr: InetAddress? = null
+    @Volatile
+    private var effectiveRelayPort: Int = 19530
+    @Volatile
+    private var effectiveStunPrimary: Int = 19528
+    @Volatile
+    private var effectiveStunSecondary: Int = 19529
+
+    private data class PendingConnectAttempt(
+        val targetDeviceId: String,
+        val onStatus: (String) -> Unit,
+        val result: CompletableDeferred<Result<ByteTransport>> = CompletableDeferred(),
+        @Volatile var activePunchToken: String = "",
+        @Volatile var activePunchChannel: ReliableUdpChannel? = null,
+    )
+
+    private val attemptLock = Any()
+    @Volatile
+    private var currentAttempt: PendingConnectAttempt? = null
+
+    fun configureAndStart(newSettings: ServiceSettings) {
+        stop()
+        settings = newSettings
+        effectiveRelayPort = newSettings.relayPort
+        effectiveStunPrimary = newSettings.stunPrimaryPort
+        effectiveStunSecondary = newSettings.stunSecondaryPort
+
+        if (!newSettings.enabled || newSettings.serverHost.isBlank()) {
+            _status.value = RendezvousStatus(
+                enabled = newSettings.enabled,
+                registered = false,
+                statusText = if (newSettings.enabled) "未配置中继服务器地址" else "未启用中继服务",
+            )
+            return
+        }
+
+        running = true
+        _status.value = RendezvousStatus(
+            enabled = true,
+            registered = false,
+            statusText = "正在连接服务 ${newSettings.serverHost}:${newSettings.signalPort} ...",
+        )
+        connectionLoopJob = scope.launch(Dispatchers.IO) {
+            runConnectionLoop()
+        }
+    }
+
+    fun stop() {
+        running = false
+        connectionLoopJob?.cancel()
+        connectionLoopJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        stunRecvJob?.cancel()
+        stunRecvJob = null
+
+        runCatching { signalSocket?.close() }
+        signalSocket = null
+        signalOut = null
+
+        synchronized(warmUdpLock) {
+            runCatching { warmUdp?.close() }
+            warmUdp = null
+        }
+
+        synchronized(attemptLock) {
+            currentAttempt?.activePunchChannel?.close()
+            currentAttempt?.result?.complete(Result.failure(IllegalStateException("中继服务已停止")))
+            currentAttempt = null
+        }
+
+        natType = NatType.Unknown
+        publicUdpAddr = ""
+        primaryMapped = ""
+        secondaryMapped = ""
+        resolvedServerAddr = null
+
+        _status.value = RendezvousStatus(
+            enabled = settings.enabled,
+            registered = false,
+            statusText = "未连接中继服务",
+        )
+    }
+
+    /**
+     * Connects to a remote Windows host identified by its 9-digit [targetDeviceId]
+     * via P2P UDP hole punching (if [preferP2p] is true and NAT allows) with automatic TCP Relay fallback.
+     */
+    suspend fun connectToDevice(
+        targetDeviceId: String,
+        preferP2p: Boolean,
+        onStatus: (String) -> Unit,
+    ): ByteTransport {
+        val normTarget = targetDeviceId.filter { it.isDigit() }
+        require(normTarget.length == 9) { "请输入正确的 9 位设备码" }
+        check(_status.value.registered) { "中继/打洞服务尚未在线，请先在「设置」中配置并启用 Nyan-Desk-Service" }
+
+        val attempt = PendingConnectAttempt(normTarget, onStatus)
+        synchronized(attemptLock) {
+            currentAttempt?.activePunchChannel?.close()
+            currentAttempt?.result?.complete(Result.failure(IllegalStateException("已有新的连接请求")))
+            currentAttempt = attempt
+        }
+
+        withContext(Dispatchers.IO) {
+            ensureWarmUdpSocket()
+            probeStun()
+            val localIps = JSONArray()
+            for (ip in LanDiscovery.localIpv4Addresses()) localIps.put(ip)
+            val udpPort = synchronized(warmUdpLock) { warmUdp?.localPort ?: 0 }
+
+            val req = JSONObject().apply {
+                put("type", "connect_request")
+                put("target_device_id", normTarget)
+                put("client_name", clientNameProvider())
+                put("local_ips", localIps)
+                put("udp_local_port", udpPort)
+                if (publicUdpAddr.isNotEmpty()) put("public_udp_addr", publicUdpAddr)
+                put("nat_type", natType.wire)
+                put("prefer_p2p", preferP2p)
+            }
+            onStatus("正在向服务器查找设备 $normTarget ...")
+            sendSignalJson(req)
+        }
+
+        val outcome = try {
+            withTimeout(25_000L) {
+                attempt.result.await()
+            }
+        } catch (e: Exception) {
+            synchronized(attemptLock) {
+                if (currentAttempt === attempt) {
+                    currentAttempt = null
+                }
+            }
+            attempt.activePunchChannel?.close()
+            throw IllegalStateException("连接远端设备超时，请检查目标是否在线", e)
+        }
+
+        return outcome.getOrThrow()
+    }
+
+    private suspend fun runConnectionLoop() {
+        while (running && scope.isActive) {
+            val cfg = settings
+            try {
+                ensureWarmUdpSocket()
+                _status.value = _status.value.copy(
+                    enabled = true,
+                    registered = false,
+                    statusText = "正在连接 ${cfg.serverHost}:${cfg.signalPort} ...",
+                )
+
+                val sock = Socket()
+                sock.tcpNoDelay = true
+                sock.keepAlive = true
+                sock.connect(InetSocketAddress(cfg.serverHost, cfg.signalPort), 6000)
+                resolvedServerAddr = sock.inetAddress
+                signalSocket = sock
+                signalOut = DataOutputStream(sock.getOutputStream())
+                val input = DataInputStream(sock.getInputStream())
+
+                probeStun()
+                sendRegister(cfg)
+
+                while (running && scope.isActive && !sock.isClosed) {
+                    val len = input.readInt()
+                    if (len <= 0 || len > 512 * 1024) break
+                    val body = ByteArray(len)
+                    input.readFully(body)
+                    val json = JSONObject(String(body, StandardCharsets.UTF_8))
+                    handleServerSignal(json)
+                }
+            } catch (e: Exception) {
+                if (running) {
+                    _status.value = _status.value.copy(
+                        enabled = true,
+                        registered = false,
+                        statusText = "服务离线: ${e.message ?: "连接失败"}",
+                    )
+                }
+            } finally {
+                heartbeatJob?.cancel()
+                heartbeatJob = null
+                runCatching { signalSocket?.close() }
+                signalSocket = null
+                signalOut = null
+            }
+
+            if (running) {
+                delay(5000)
+            }
+        }
+    }
+
+    private fun sendRegister(cfg: ServiceSettings) {
+        val localIps = JSONArray()
+        for (ip in LanDiscovery.localIpv4Addresses()) localIps.put(ip)
+        val udpPort = synchronized(warmUdpLock) { warmUdp?.localPort ?: 0 }
+
+        val obj = JSONObject().apply {
+            put("type", "register")
+            put("device_id", deviceIdProvider())
+            put("host_name", clientNameProvider())
+            put("host_enabled", false) // Android controller-only
+            put("tcp_listen_port", 0)
+            put("local_ips", localIps)
+            put("udp_local_port", udpPort)
+            if (publicUdpAddr.isNotEmpty()) put("public_udp_addr", publicUdpAddr)
+            put("nat_type", natType.wire)
+            if (cfg.accessKey.isNotEmpty()) {
+                put("access_key_hash", NyanCrypto.hashServiceAccessKey(cfg.accessKey))
+            }
+        }
+        sendSignalJson(obj)
+    }
+
+    private fun sendHeartbeat() {
+        if (!_status.value.registered) return
+        val udpPort = synchronized(warmUdpLock) { warmUdp?.localPort ?: 0 }
+        val hb = JSONObject().apply {
+            put("type", "heartbeat")
+            put("host_enabled", false)
+            put("udp_local_port", udpPort)
+            if (publicUdpAddr.isNotEmpty()) put("public_udp_addr", publicUdpAddr)
+            put("nat_type", natType.wire)
+        }
+        sendSignalJson(hb)
+    }
+
+    private fun sendSignalJson(obj: JSONObject) {
+        val body = obj.toString().toByteArray(StandardCharsets.UTF_8)
+        synchronized(sendLock) {
+            val out = signalOut ?: return
+            runCatching {
+                out.writeInt(body.size)
+                out.write(body)
+                out.flush()
+            }
+        }
+    }
+
+    private fun handleServerSignal(obj: JSONObject) {
+        when (obj.optString("type")) {
+            "register_ack" -> {
+                val ok = obj.optBoolean("ok", false)
+                if (ok) {
+                    val observed = obj.optString("observed_ip", "")
+                    obj.optInt("relay_port", 0).takeIf { it > 0 }?.let { effectiveRelayPort = it }
+                    obj.optInt("stun_primary_port", 0).takeIf { it > 0 }?.let { effectiveStunPrimary = it }
+                    obj.optInt("stun_secondary_port", 0).takeIf { it > 0 }?.let { effectiveStunSecondary = it }
+
+                    probeStun()
+                    _status.value = RendezvousStatus(
+                        enabled = true,
+                        registered = true,
+                        statusText = "已上线 · ${natType.label}",
+                        natType = natType,
+                        observedIp = observed,
+                        publicUdpAddr = publicUdpAddr,
+                    )
+
+                    heartbeatJob?.cancel()
+                    heartbeatJob = scope.launch(Dispatchers.IO) {
+                        delay(450)
+                        sendHeartbeat()
+                        while (isActive && running) {
+                            delay(15_000)
+                            probeStun()
+                            sendHeartbeat()
+                        }
+                    }
+                } else {
+                    val err = obj.optString("error", "服务注册失败")
+                    _status.value = _status.value.copy(
+                        enabled = true,
+                        registered = false,
+                        statusText = err,
+                    )
+                }
+            }
+
+            "connect_error" -> {
+                val err = obj.optString("error", "连接目标设备失败")
+                val attempt = synchronized(attemptLock) {
+                    val a = currentAttempt
+                    currentAttempt = null
+                    a
+                }
+                attempt?.result?.complete(Result.failure(IllegalStateException(err)))
+            }
+
+            "punch_coordinate" -> {
+                val role = obj.optString("role")
+                if (role != "client") return // Controller-only ignores host roles
+                val token = obj.optString("session_token")
+                val peerPub = obj.optString("peer_public_udp_addr", "")
+                val timeoutMs = obj.optInt("punch_timeout_ms", 2800)
+                obj.optInt("relay_port", 0).takeIf { it > 0 }?.let { effectiveRelayPort = it }
+                val localArr = obj.optJSONArray("peer_local_udp_addrs")
+                val allAddrs = buildList {
+                    if (peerPub.isNotBlank()) add(peerPub)
+                    if (localArr != null) {
+                        for (i in 0 until localArr.length()) {
+                            localArr.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
+                        }
+                    }
+                }
+                val attempt = currentAttempt ?: return
+                attempt.activePunchToken = token
+                attempt.onStatus("正在尝试 P2P UDP NAT 打洞直连...")
+
+                scope.launch(Dispatchers.IO) {
+                    val sock = takeWarmUdpSocket()
+                    val channel = ReliableUdpChannel(sock)
+                    attempt.activePunchChannel = channel
+                    val candidates = ReliableUdpChannel.parseEndpoints(allAddrs)
+                    val ok = channel.punch(scope, token, candidates, timeoutMs)
+                    if (ok) {
+                        sendSignalJson(
+                            JSONObject().apply {
+                                put("type", "punch_result")
+                                put("session_token", token)
+                                put("succeeded", true)
+                            },
+                        )
+                        synchronized(attemptLock) {
+                            if (currentAttempt === attempt) currentAttempt = null
+                        }
+                        attempt.result.complete(Result.success(channel))
+                    } else {
+                        attempt.activePunchChannel = null
+                        if (!attempt.result.isCompleted) {
+                            attempt.onStatus("UDP 打洞未成功，正在自动切换至加密中继转发...")
+                            sendSignalJson(
+                                JSONObject().apply {
+                                    put("type", "fallback_to_relay")
+                                    put("session_token", token)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            "relay_ready" -> {
+                val role = obj.optString("role")
+                if (role != "client") return
+                val token = obj.optString("session_token")
+                val relayPort = obj.optInt("relay_port", effectiveRelayPort)
+                val reason = obj.optString("reason", "relay")
+                val attempt = currentAttempt ?: return
+
+                attempt.activePunchChannel?.close()
+                attempt.activePunchChannel = null
+                attempt.onStatus("正在建立加密中继转发通道 ($reason)...")
+
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val sock = Socket()
+                        sock.tcpNoDelay = true
+                        sock.keepAlive = true
+                        sock.connect(InetSocketAddress(settings.serverHost, relayPort), 8000)
+                        sock.soTimeout = 10_000
+                        val out = sock.getOutputStream()
+                        out.write(buildRelayHandshake(isClientRole = true, sessionToken = token))
+                        out.flush()
+
+                        val ack = ByteArray(4)
+                        DataInputStream(sock.getInputStream()).readFully(ack)
+                        if (ack[0] == 'O'.code.toByte() && ack[1] == 'K'.code.toByte()) {
+                            sock.soTimeout = 0
+                            synchronized(attemptLock) {
+                                if (currentAttempt === attempt) currentAttempt = null
+                            }
+                            attempt.result.complete(Result.success(TcpByteTransport(sock, TransportKind.RelayTcp)))
+                        } else {
+                            runCatching { sock.close() }
+                            synchronized(attemptLock) {
+                                if (currentAttempt === attempt) currentAttempt = null
+                            }
+                            attempt.result.complete(Result.failure(IllegalStateException("中继配对失败或会话已过期")))
+                        }
+                    } catch (e: Exception) {
+                        synchronized(attemptLock) {
+                            if (currentAttempt === attempt) currentAttempt = null
+                        }
+                        attempt.result.complete(
+                            Result.failure(IllegalStateException("连接中继端口失败: ${e.message ?: "网络异常"}", e)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureWarmUdpSocket() {
+        synchronized(warmUdpLock) {
+            if (warmUdp != null && !warmUdp!!.isClosed) return
+            val sock = DatagramSocket()
+            sock.soTimeout = 250
+            warmUdp = sock
+            primaryMapped = ""
+            secondaryMapped = ""
+            stunRecvJob?.cancel()
+            stunRecvJob = scope.launch(Dispatchers.IO) {
+                listenStunResponses(sock)
+            }
+        }
+    }
+
+    private fun takeWarmUdpSocket(): DatagramSocket {
+        val taken = synchronized(warmUdpLock) {
+            stunRecvJob?.cancel()
+            stunRecvJob = null
+            val existing = warmUdp
+            warmUdp = null
+            existing ?: DatagramSocket()
+        }
+        // Prepare a fresh warm socket for subsequent sessions
+        ensureWarmUdpSocket()
+        probeStun()
+        return taken
+    }
+
+    private fun probeStun() {
+        if (!running) return
+        val serverIp = resolvedServerAddr ?: runCatching {
+            InetAddress.getByName(settings.serverHost)
+        }.getOrNull() ?: return
+
+        val sock = synchronized(warmUdpLock) { warmUdp } ?: return
+        if (sock.isClosed) return
+
+        fun sendProbe(port: Int, txId: Long) {
+            if (port <= 0) return
+            val pkt = ByteArray(12)
+            pkt[0] = 'N'.code.toByte()
+            pkt[1] = 'Y'.code.toByte()
+            pkt[2] = 'S'.code.toByte()
+            pkt[3] = 'T'.code.toByte()
+            for (i in 0 until 8) {
+                pkt[4 + i] = ((txId ushr ((7 - i) * 8)) and 0xFFL).toByte()
+            }
+            runCatching { sock.send(DatagramPacket(pkt, pkt.size, serverIp, port)) }
+        }
+
+        txPrimary = nextTxId.getAndIncrement()
+        sendProbe(effectiveStunPrimary, txPrimary)
+        if (effectiveStunSecondary > 0 && effectiveStunSecondary != effectiveStunPrimary) {
+            txSecondary = nextTxId.getAndIncrement()
+            sendProbe(effectiveStunSecondary, txSecondary)
+        }
+    }
+
+    private fun listenStunResponses(sock: DatagramSocket) {
+        val buf = ByteArray(1024)
+        val pkt = DatagramPacket(buf, buf.size)
+        while (running && !sock.isClosed) {
+            // Stop reading once socket was handed off to ReliableUdpChannel
+            if (synchronized(warmUdpLock) { warmUdp !== sock }) break
+            try {
+                pkt.length = buf.size
+                sock.receive(pkt)
+            } catch (_: SocketTimeoutException) {
+                continue
+            } catch (_: Exception) {
+                break
+            }
+            val n = pkt.length
+            if (n < 6 || buf[0] != 'N'.code.toByte() || buf[1] != 'Y'.code.toByte() ||
+                buf[2] != 'S'.code.toByte() || buf[3] != 'T'.code.toByte()
+            ) {
+                continue
+            }
+            val json = runCatching {
+                JSONObject(String(buf, 4, n - 4, StandardCharsets.UTF_8))
+            }.getOrNull() ?: continue
+            val txId = json.optLong("tx_id", -1L)
+            val pubIp = json.optString("public_ip", "")
+            val pubPort = json.optInt("public_port", 0)
+            if (pubIp.isBlank() || pubPort <= 0) continue
+
+            val mapped = "$pubIp:$pubPort"
+            if (txId == txPrimary) {
+                primaryMapped = mapped
+                publicUdpAddr = mapped
+            } else if (txId == txSecondary) {
+                secondaryMapped = mapped
+            }
+
+            val prev = natType
+            natType = when {
+                primaryMapped.isNotEmpty() && secondaryMapped.isNotEmpty() ->
+                    if (primaryMapped == secondaryMapped) NatType.OpenOrCone else NatType.Symmetric
+                primaryMapped.isNotEmpty() -> NatType.OpenOrCone
+                else -> NatType.Unknown
+            }
+
+            if (_status.value.registered && natType != prev) {
+                _status.value = _status.value.copy(
+                    natType = natType,
+                    publicUdpAddr = publicUdpAddr,
+                    statusText = "已上线 · ${natType.label}",
+                )
+                sendHeartbeat()
+            }
+        }
+    }
+
+    companion object {
+        fun buildRelayHandshake(isClientRole: Boolean, sessionToken: String): ByteArray {
+            val out = ByteArray(40)
+            out[0] = 'N'.code.toByte()
+            out[1] = 'Y'.code.toByte()
+            out[2] = 'R'.code.toByte()
+            out[3] = 'L'.code.toByte()
+            out[4] = 1
+            out[5] = if (isClientRole) 1 else 0
+            val tok = sessionToken.toByteArray(StandardCharsets.US_ASCII)
+            System.arraycopy(tok, 0, out, 8, minOf(tok.size, 32))
+            return out
+        }
+    }
+}

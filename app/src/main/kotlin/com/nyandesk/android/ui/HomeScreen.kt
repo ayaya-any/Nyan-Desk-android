@@ -83,6 +83,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.ConnectionMode
 import com.nyandesk.android.core.ControlPreferences
 import com.nyandesk.android.core.ProtocolConstants
@@ -92,6 +93,7 @@ import com.nyandesk.android.core.ServiceSettings
 import com.nyandesk.android.core.TouchControlMode
 import com.nyandesk.android.core.VideoCodecType
 import com.nyandesk.android.core.formatDeviceIdDisplay
+import com.nyandesk.android.media.OpusAudioDecoder
 import com.nyandesk.android.network.DiscoveredLanPeer
 import com.nyandesk.android.network.RendezvousStatus
 import com.nyandesk.android.ui.theme.StatusAmber
@@ -111,6 +113,7 @@ fun HomeScreen(viewModel: MainViewModel) {
     val recentConnections by viewModel.recentConnections.collectAsState()
     val lanPeers by viewModel.lanPeers.collectAsState()
     val clientName by viewModel.clientName.collectAsState()
+    val trustedHostsCount by viewModel.trustedHostsCount.collectAsState()
 
     var pendingLanPeer by remember { mutableStateOf<DiscoveredLanPeer?>(null) }
     var pendingRecent by remember { mutableStateOf<RecentConnection?>(null) }
@@ -186,12 +189,17 @@ fun HomeScreen(viewModel: MainViewModel) {
                     serviceSettings = serviceSettings,
                     rendezvousStatus = rendezvousStatus,
                     controlPrefs = controlPrefs,
+                    trustedHostsCount = trustedHostsCount,
                     onSaveClientName = { viewModel.updateClientName(it) },
                     onSaveService = {
                         viewModel.saveServiceSettings(it)
                         scope.launch { snackbarHostState.showSnackbar("中继与打洞服务配置已保存") }
                     },
                     onSaveControlPrefs = { viewModel.saveControlPreferences(it) },
+                    onClearTrustedHosts = {
+                        viewModel.clearTrustedHosts()
+                        scope.launch { snackbarHostState.showSnackbar("已清除全部受信任主机指纹") }
+                    },
                 )
             }
         }
@@ -634,9 +642,11 @@ private fun SettingsTab(
     serviceSettings: ServiceSettings,
     rendezvousStatus: RendezvousStatus,
     controlPrefs: ControlPreferences,
+    trustedHostsCount: Int,
     onSaveClientName: (String) -> Unit,
     onSaveService: (ServiceSettings) -> Unit,
     onSaveControlPrefs: (ControlPreferences) -> Unit,
+    onClearTrustedHosts: () -> Unit,
 ) {
     var enabled by remember(serviceSettings) { mutableStateOf(serviceSettings.enabled) }
     var serverHost by remember(serviceSettings) { mutableStateOf(serviceSettings.serverHost) }
@@ -646,6 +656,8 @@ private fun SettingsTab(
     var relayPort by remember(serviceSettings) { mutableStateOf(serviceSettings.relayPort.toString()) }
     var accessKey by remember(serviceSettings) { mutableStateOf(serviceSettings.accessKey) }
     var preferP2p by remember(serviceSettings) { mutableStateOf(serviceSettings.preferP2p) }
+    var useTls by remember(serviceSettings) { mutableStateOf(serviceSettings.useTls) }
+    var certFingerprint by remember(serviceSettings) { mutableStateOf(serviceSettings.certFingerprint) }
     var nameInput by remember(clientName) { mutableStateOf(clientName) }
 
     Column(
@@ -778,14 +790,45 @@ private fun SettingsTab(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("优先尝试 UDP P2P 打洞直连", style = MaterialTheme.typography.bodyMedium)
+                        Text("优先尝试 IPv6/IPv4 UDP P2P 打洞直连", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            text = "打洞超时或对称型 NAT 时自动无缝切换加密 TCP 中继",
+                            text = "优先直连公网 IPv6；超时或对称型 NAT 自动无缝切换加密中继",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Switch(checked = preferP2p, onCheckedChange = { preferP2p = it })
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("启用信令 TLS 1.3 加密", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = if (rendezvousStatus.peerTlsFingerprint.isNotEmpty()) {
+                                "已连接指纹：${rendezvousStatus.peerTlsFingerprint.take(23)}…"
+                            } else {
+                                "需服务端开启 --tls-self-signed 或配置 PEM 证书"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = useTls, onCheckedChange = { useTls = it })
+                }
+
+                if (useTls) {
+                    OutlinedTextField(
+                        value = certFingerprint,
+                        onValueChange = { certFingerprint = it },
+                        label = { Text("TLS 证书 SHA-256 指纹固定（可选）") },
+                        placeholder = { Text("留空允许自签证书；填写 AA:BB:... 严格防劫持") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
 
                 Button(
@@ -800,6 +843,8 @@ private fun SettingsTab(
                                 relayPort = relayPort.toIntOrNull() ?: ProtocolConstants.DEFAULT_RELAY_PORT,
                                 accessKey = accessKey.trim(),
                                 preferP2p = preferP2p,
+                                useTls = useTls,
+                                certFingerprint = certFingerprint.trim(),
                             ),
                         )
                     },
@@ -863,11 +908,28 @@ private fun SettingsTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("接收远端音频（IMA-ADPCM）")
+                    Text("接收远端音频（Opus / ADPCM）")
                     Switch(
                         checked = controlPrefs.audioEnabled,
                         onCheckedChange = { onSaveControlPrefs(controlPrefs.copy(audioEnabled = it)) },
                     )
+                }
+
+                if (controlPrefs.audioEnabled) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (OpusAudioDecoder.isSupported()) {
+                            FilterChip(
+                                selected = controlPrefs.preferredAudioCodec == AudioCodecType.Opus,
+                                onClick = { onSaveControlPrefs(controlPrefs.copy(preferredAudioCodec = AudioCodecType.Opus)) },
+                                label = { Text("Opus 48 kbps (推荐)") },
+                            )
+                        }
+                        FilterChip(
+                            selected = controlPrefs.preferredAudioCodec == AudioCodecType.ImaAdpcm,
+                            onClick = { onSaveControlPrefs(controlPrefs.copy(preferredAudioCodec = AudioCodecType.ImaAdpcm)) },
+                            label = { Text("IMA-ADPCM (兼容)") },
+                        )
+                    }
                 }
 
                 Row(
@@ -880,6 +942,29 @@ private fun SettingsTab(
                         checked = controlPrefs.clipboardEnabled,
                         onCheckedChange = { onSaveControlPrefs(controlPrefs.copy(clipboardEnabled = it)) },
                     )
+                }
+
+                HorizontalDivider()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("主机身份防劫持 (ECDSA-P256 TOFU)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "已记录 $trustedHostsCount 台受信任 Windows 主机指纹",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(
+                        onClick = onClearTrustedHosts,
+                        enabled = trustedHostsCount > 0,
+                    ) {
+                        Text("清除信任")
+                    }
                 }
             }
         }

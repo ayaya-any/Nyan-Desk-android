@@ -22,6 +22,7 @@ interface ByteTransport {
     val peerAddress: String
     val peerPort: Int
     val isOpen: Boolean
+    val pendingBytesToWrite: Long get() = 0L
 
     fun write(bytes: ByteArray): Boolean
     fun startReading(

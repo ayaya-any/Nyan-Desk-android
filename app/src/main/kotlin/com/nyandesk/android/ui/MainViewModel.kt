@@ -48,6 +48,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _recentConnections = MutableStateFlow(prefs.loadRecentConnections())
     val recentConnections: StateFlow<List<RecentConnection>> = _recentConnections.asStateFlow()
 
+    private val _trustedHostsCount = MutableStateFlow(prefs.trustedHostsCount())
+    val trustedHostsCount: StateFlow<Int> = _trustedHostsCount.asStateFlow()
+
     private val _inSessionScreen = MutableStateFlow(false)
     val inSessionScreen: StateFlow<Boolean> = _inSessionScreen.asStateFlow()
 
@@ -70,6 +73,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         context = application.applicationContext,
         clientNameProvider = { _clientName.value },
         clientDeviceIdProvider = { localDeviceId },
+        trustedHostLookup = { key -> prefs.getTrustedHostFingerprint(key) },
+        trustHostRecorder = { key, fp ->
+            prefs.trustHostFingerprint(key, fp)
+            _trustedHostsCount.value = prefs.trustedHostsCount()
+        },
     )
     val sessionState: StateFlow<SessionUiState> = session.uiState
     val tileBitmap: StateFlow<Bitmap?> = session.tileBitmap
@@ -177,6 +185,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeRecent(id: String) {
         _recentConnections.value = prefs.removeRecentConnection(id)
+    }
+
+    fun clearTrustedHosts() {
+        prefs.clearTrustedHosts()
+        _trustedHostsCount.value = 0
     }
 
     fun attachVideoSurface(surface: Surface?) {

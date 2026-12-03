@@ -1,7 +1,8 @@
 package com.nyandesk.android.core
 
 object ProtocolConstants {
-    const val PROTOCOL_VERSION: Long = 1L
+    // NyanWire v2: Explicit little-endian UTF-8 binary protocol (zero Qt QDataStream dependency)
+    const val PROTOCOL_VERSION: Long = 2L
     const val DEFAULT_LISTEN_PORT: Int = 19527
     const val LAN_DISCOVERY_PORT: Int = 45819
     const val DEFAULT_SIGNAL_PORT: Int = 19528
@@ -15,7 +16,7 @@ object ProtocolConstants {
 }
 
 enum class MsgType(val code: Int) {
-    // Handshake (unencrypted)
+    // Handshake (unencrypted, authenticated via ECDH + ECDSA identity + PBKDF2/HMAC)
     ServerHello(0x0001),
     ClientHello(0x0002),
     AuthResult(0x0003),
@@ -56,12 +57,58 @@ enum class MsgType(val code: Int) {
     }
 }
 
+enum class PacketPriority(val level: Int) {
+    Critical(0), // Handshake, Ping/Pong, Input, Control
+    Media(1),    // Audio, Video, Config, Clipboard
+    Bulk(2);     // File browsing & streaming chunks
+
+    companion object {
+        fun forMsgType(type: MsgType): PacketPriority = when (type) {
+            MsgType.ServerHello,
+            MsgType.ClientHello,
+            MsgType.AuthResult,
+            MsgType.Ping,
+            MsgType.Pong,
+            MsgType.SwitchMonitor,
+            MsgType.RequestKeyframe,
+            MsgType.Disconnect,
+            MsgType.MouseEvent,
+            MsgType.KeyEvent,
+            MsgType.SpecialAction,
+            -> Critical
+
+            MsgType.FileListRequest,
+            MsgType.FileListResponse,
+            MsgType.FileMkdirRequest,
+            MsgType.FileMkdirResponse,
+            MsgType.FileTransferOffer,
+            MsgType.FileTransferAccept,
+            MsgType.FileTransferChunk,
+            MsgType.FileTransferComplete,
+            MsgType.FileTransferCancel,
+            -> Bulk
+
+            else -> Media
+        }
+    }
+}
+
 enum class VideoCodecType(val code: Int, val label: String) {
     TileDelta(0, "Tile-Delta"),
     H264(1, "H.264");
 
     companion object {
         fun fromCode(code: Int): VideoCodecType = entries.firstOrNull { it.code == code } ?: TileDelta
+    }
+}
+
+enum class AudioCodecType(val code: Int, val label: String) {
+    PcmS16(0, "PCM"),
+    ImaAdpcm(1, "IMA-ADPCM"),
+    Opus(2, "Opus 48k");
+
+    companion object {
+        fun fromCode(code: Int): AudioCodecType = entries.firstOrNull { it.code == code } ?: ImaAdpcm
     }
 }
 
@@ -136,6 +183,8 @@ data class ServerHelloMsg(
     val serverNonce: ByteArray = ByteArray(0),
     val unattendedSalt: ByteArray = ByteArray(0),
     val hasUnattendedPassword: Boolean = false,
+    val identityPubKey: ByteArray = ByteArray(0),
+    val identitySignature: ByteArray = ByteArray(0),
 )
 
 data class ClientHelloMsg(
@@ -162,6 +211,7 @@ data class SessionConfigMsg(
     val targetFps: Int = 30,
     val audioEnabled: Boolean = true,
     val clipboardEnabled: Boolean = true,
+    val preferredAudioCodec: AudioCodecType = AudioCodecType.Opus,
 )
 
 data class VideoFrameMsg(
@@ -179,7 +229,7 @@ data class AudioFrameMsg(
     val seq: Long = 0,
     val sampleRate: Int = 48000,
     val channels: Int = 2,
-    val codec: Int = 1,
+    val codec: Int = AudioCodecType.Opus.code,
     val payload: ByteArray = ByteArray(0),
 )
 
@@ -255,84 +305,88 @@ data class FileTransferCancelMsg(
 )
 
 object ProtocolCodec {
-    private fun writeMonitor(w: QDataStreamWriter, m: MonitorInfo) {
-        w.writeInt(m.index)
-            .writeQString(m.name)
-            .writeInt(m.x)
-            .writeInt(m.y)
-            .writeInt(m.width)
-            .writeInt(m.height)
+    private fun writeMonitor(w: WireWriter, m: MonitorInfo) {
+        w.writeI32(m.index)
+            .writeString(m.name)
+            .writeI32(m.x)
+            .writeI32(m.y)
+            .writeI32(m.width)
+            .writeI32(m.height)
             .writeBool(m.isPrimary)
-            .writeQtFloat(m.dpiScale)
+            .writeF32(m.dpiScale)
     }
 
-    private fun readMonitor(r: QDataStreamReader): MonitorInfo = MonitorInfo(
-        index = r.readInt(),
-        name = r.readQString(),
-        x = r.readInt(),
-        y = r.readInt(),
-        width = r.readInt(),
-        height = r.readInt(),
+    private fun readMonitor(r: WireReader): MonitorInfo = MonitorInfo(
+        index = r.readI32(),
+        name = r.readString(),
+        x = r.readI32(),
+        y = r.readI32(),
+        width = r.readI32(),
+        height = r.readI32(),
         isPrimary = r.readBool(),
-        dpiScale = r.readQtFloat(),
+        dpiScale = r.readF32(),
     )
 
-    fun serializeServerHello(msg: ServerHelloMsg): ByteArray = QDataStreamWriter()
-        .writeUInt(msg.protocolVersion)
-        .writeQString(msg.hostName)
-        .writeQString(msg.deviceId)
-        .writeQByteArray(msg.serverEcdhPubKey)
-        .writeQByteArray(msg.serverNonce)
-        .writeQByteArray(msg.unattendedSalt)
+    fun serializeServerHello(msg: ServerHelloMsg): ByteArray = WireWriter(320)
+        .writeU32(msg.protocolVersion)
+        .writeString(msg.hostName)
+        .writeString(msg.deviceId)
+        .writeBytes(msg.serverEcdhPubKey)
+        .writeBytes(msg.serverNonce)
+        .writeBytes(msg.unattendedSalt)
         .writeBool(msg.hasUnattendedPassword)
+        .writeBytes(msg.identityPubKey)
+        .writeBytes(msg.identitySignature)
         .toByteArray()
 
     fun deserializeServerHello(data: ByteArray): ServerHelloMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return ServerHelloMsg(
-            protocolVersion = r.readUInt(),
-            hostName = r.readQString(),
-            deviceId = r.readQString(),
-            serverEcdhPubKey = r.readQByteArray(128),
-            serverNonce = r.readQByteArray(128),
-            unattendedSalt = r.readQByteArray(128),
+            protocolVersion = r.readU32(),
+            hostName = r.readString(),
+            deviceId = r.readString(),
+            serverEcdhPubKey = r.readBytes(128),
+            serverNonce = r.readBytes(128),
+            unattendedSalt = r.readBytes(128),
             hasUnattendedPassword = r.readBool(),
+            identityPubKey = r.readBytes(128),
+            identitySignature = r.readBytes(128),
         )
     }
 
-    fun serializeClientHello(msg: ClientHelloMsg): ByteArray = QDataStreamWriter()
-        .writeUInt(msg.protocolVersion)
-        .writeQString(msg.clientName)
-        .writeQString(msg.deviceId)
-        .writeQByteArray(msg.clientEcdhPubKey)
-        .writeQByteArray(msg.clientNonce)
-        .writeQByteArray(msg.tempPasswordProof)
-        .writeQByteArray(msg.unattendedProof)
+    fun serializeClientHello(msg: ClientHelloMsg): ByteArray = WireWriter(256)
+        .writeU32(msg.protocolVersion)
+        .writeString(msg.clientName)
+        .writeString(msg.deviceId)
+        .writeBytes(msg.clientEcdhPubKey)
+        .writeBytes(msg.clientNonce)
+        .writeBytes(msg.tempPasswordProof)
+        .writeBytes(msg.unattendedProof)
         .toByteArray()
 
     fun deserializeClientHello(data: ByteArray): ClientHelloMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return ClientHelloMsg(
-            protocolVersion = r.readUInt(),
-            clientName = r.readQString(),
-            deviceId = r.readQString(),
-            clientEcdhPubKey = r.readQByteArray(128),
-            clientNonce = r.readQByteArray(128),
-            tempPasswordProof = r.readQByteArray(128),
-            unattendedProof = r.readQByteArray(128),
+            protocolVersion = r.readU32(),
+            clientName = r.readString(),
+            deviceId = r.readString(),
+            clientEcdhPubKey = r.readBytes(128),
+            clientNonce = r.readBytes(128),
+            tempPasswordProof = r.readBytes(128),
+            unattendedProof = r.readBytes(128),
         )
     }
 
     fun serializeAuthResult(msg: AuthResultMsg): ByteArray {
-        val w = QDataStreamWriter()
+        val w = WireWriter(128 + msg.monitors.size * 64)
             .writeBool(msg.accepted)
-            .writeQString(msg.errorMessage)
+            .writeString(msg.errorMessage)
             .writeBool(msg.permissions.allowInput)
             .writeBool(msg.permissions.allowClipboard)
             .writeBool(msg.permissions.allowFileTransfer)
             .writeBool(msg.permissions.allowAudio)
-            .writeInt(msg.activeMonitor)
-            .writeUInt(msg.monitors.size.toLong())
+            .writeI32(msg.activeMonitor)
+            .writeU32(msg.monitors.size.toLong())
         for (m in msg.monitors) {
             writeMonitor(w, m)
         }
@@ -340,17 +394,17 @@ object ProtocolCodec {
     }
 
     fun deserializeAuthResult(data: ByteArray): AuthResultMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         val accepted = r.readBool()
-        val errorMessage = r.readQString()
+        val errorMessage = r.readString()
         val permissions = SessionPermissions(
             allowInput = r.readBool(),
             allowClipboard = r.readBool(),
             allowFileTransfer = r.readBool(),
             allowAudio = r.readBool(),
         )
-        val activeMonitor = r.readInt()
-        val count = r.readUInt().toInt()
+        val activeMonitor = r.readI32()
+        val count = r.readU32().toInt()
         require(count in 0..32) { "Invalid monitor count: $count" }
         val monitors = List(count) { readMonitor(r) }
         return AuthResultMsg(
@@ -362,242 +416,256 @@ object ProtocolCodec {
         )
     }
 
-    fun serializeSessionConfig(msg: SessionConfigMsg): ByteArray = QDataStreamWriter(16)
-        .writeUByte(msg.preferredCodec.code)
-        .writeUByte(msg.quality.code)
-        .writeUByte(msg.targetFps)
+    fun serializeSessionConfig(msg: SessionConfigMsg): ByteArray = WireWriter(16)
+        .writeU8(msg.preferredCodec.code)
+        .writeU8(msg.quality.code)
+        .writeU8(msg.targetFps)
         .writeBool(msg.audioEnabled)
         .writeBool(msg.clipboardEnabled)
+        .writeU8(msg.preferredAudioCodec.code)
         .toByteArray()
 
     fun deserializeSessionConfig(data: ByteArray): SessionConfigMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
+        val codec = VideoCodecType.fromCode(r.readU8())
+        val quality = QualityPreset.fromCode(r.readU8())
+        val fps = r.readU8()
+        val audio = r.readBool()
+        val clipboard = r.readBool()
+        val audioCodec = if (r.remaining >= 1) AudioCodecType.fromCode(r.readU8()) else AudioCodecType.ImaAdpcm
         return SessionConfigMsg(
-            preferredCodec = VideoCodecType.fromCode(r.readUByte()),
-            quality = QualityPreset.fromCode(r.readUByte()),
-            targetFps = r.readUByte(),
-            audioEnabled = r.readBool(),
-            clipboardEnabled = r.readBool(),
+            preferredCodec = codec,
+            quality = quality,
+            targetFps = fps,
+            audioEnabled = audio,
+            clipboardEnabled = clipboard,
+            preferredAudioCodec = audioCodec,
         )
     }
 
     fun deserializeMonitorList(data: ByteArray): Pair<List<MonitorInfo>, Int> {
-        val r = QDataStreamReader(data)
-        val active = r.readInt()
-        val count = r.readUInt().toInt()
+        val r = WireReader(data)
+        val active = r.readI32()
+        val count = r.readU32().toInt()
         require(count in 0..32) { "Invalid monitor count: $count" }
         val list = List(count) { readMonitor(r) }
         return list to active
     }
 
-    fun serializeVideoFrame(msg: VideoFrameMsg): ByteArray = QDataStreamWriter(32 + msg.payload.size)
-        .writeLong(msg.frameId)
-        .writeLong(msg.timestampMs)
-        .writeUByte(msg.codec.code)
-        .writeUShort(msg.width)
-        .writeUShort(msg.height)
-        .writeInt(msg.monitorIndex)
+    fun serializeVideoFrame(msg: VideoFrameMsg): ByteArray = WireWriter(32 + msg.payload.size)
+        .writeU64(msg.frameId)
+        .writeI64(msg.timestampMs)
+        .writeU8(msg.codec.code)
+        .writeU16(msg.width)
+        .writeU16(msg.height)
+        .writeI32(msg.monitorIndex)
         .writeBool(msg.isKeyFrame)
-        .writeQByteArray(msg.payload)
+        .writeBytes(msg.payload)
         .toByteArray()
 
     fun deserializeVideoFrame(data: ByteArray): VideoFrameMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return VideoFrameMsg(
-            frameId = r.readLong(),
-            timestampMs = r.readLong(),
-            codec = VideoCodecType.fromCode(r.readUByte()),
-            width = r.readUShort(),
-            height = r.readUShort(),
-            monitorIndex = r.readInt(),
+            frameId = r.readU64(),
+            timestampMs = r.readI64(),
+            codec = VideoCodecType.fromCode(r.readU8()),
+            width = r.readU16(),
+            height = r.readU16(),
+            monitorIndex = r.readI32(),
             isKeyFrame = r.readBool(),
-            payload = r.readQByteArray(),
+            payload = r.readBytes(),
         )
     }
 
-    fun serializeAudioFrame(msg: AudioFrameMsg): ByteArray = QDataStreamWriter(24 + msg.payload.size)
-        .writeLong(msg.seq)
-        .writeUInt(msg.sampleRate.toLong())
-        .writeUByte(msg.channels)
-        .writeUByte(msg.codec)
-        .writeQByteArray(msg.payload)
+    fun serializeAudioFrame(msg: AudioFrameMsg): ByteArray = WireWriter(24 + msg.payload.size)
+        .writeU64(msg.seq)
+        .writeU32(msg.sampleRate.toLong())
+        .writeU8(msg.channels)
+        .writeU8(msg.codec)
+        .writeBytes(msg.payload)
         .toByteArray()
 
     fun deserializeAudioFrame(data: ByteArray): AudioFrameMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return AudioFrameMsg(
-            seq = r.readLong(),
-            sampleRate = r.readUInt().toInt(),
-            channels = r.readUByte(),
-            codec = r.readUByte(),
-            payload = r.readQByteArray(2 * 1024 * 1024),
+            seq = r.readU64(),
+            sampleRate = r.readU32().toInt(),
+            channels = r.readU8(),
+            codec = r.readU8(),
+            payload = r.readBytes(2 * 1024 * 1024),
         )
     }
 
-    fun serializeMouseEvent(msg: MouseEventMsg): ByteArray = QDataStreamWriter(24)
-        .writeUByte(msg.action.code)
-        .writeDouble(msg.normX)
-        .writeDouble(msg.normY)
-        .writeInt(msg.wheelDelta)
+    fun serializeMouseEvent(msg: MouseEventMsg): ByteArray = WireWriter(24)
+        .writeU8(msg.action.code)
+        .writeF64(msg.normX)
+        .writeF64(msg.normY)
+        .writeI32(msg.wheelDelta)
         .toByteArray()
 
     fun deserializeMouseEvent(data: ByteArray): MouseEventMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return MouseEventMsg(
-            action = MouseAction.fromCode(r.readUByte()),
-            normX = r.readDouble(),
-            normY = r.readDouble(),
-            wheelDelta = r.readInt(),
+            action = MouseAction.fromCode(r.readU8()),
+            normX = r.readF64(),
+            normY = r.readF64(),
+            wheelDelta = r.readI32(),
         )
     }
 
-    fun serializeKeyEvent(msg: KeyEventMsg): ByteArray = QDataStreamWriter(12)
-        .writeUInt(msg.virtualKey.toLong())
-        .writeUShort(msg.scanCode)
+    fun serializeKeyEvent(msg: KeyEventMsg): ByteArray = WireWriter(12)
+        .writeU32(msg.virtualKey.toLong())
+        .writeU16(msg.scanCode)
         .writeBool(msg.isDown)
         .writeBool(msg.isExtended)
         .toByteArray()
 
     fun deserializeKeyEvent(data: ByteArray): KeyEventMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return KeyEventMsg(
-            virtualKey = r.readUInt().toInt(),
-            scanCode = r.readUShort(),
+            virtualKey = r.readU32().toInt(),
+            scanCode = r.readU16(),
             isDown = r.readBool(),
             isExtended = r.readBool(),
         )
     }
 
-    fun serializePing(timestampMs: Long): ByteArray = QDataStreamWriter(8).writeLong(timestampMs).toByteArray()
+    fun serializePing(timestampMs: Long, lastRttMs: Int = 0): ByteArray = WireWriter(12)
+        .writeI64(timestampMs)
+        .writeU32(lastRttMs.coerceAtLeast(0).toLong())
+        .toByteArray()
 
-    fun deserializePong(data: ByteArray): Long = QDataStreamReader(data).readLong()
+    fun deserializePong(data: ByteArray): Long {
+        val r = WireReader(data)
+        return r.readI64()
+    }
 
-    fun serializeSwitchMonitor(index: Int): ByteArray = QDataStreamWriter(4).writeInt(index).toByteArray()
+    fun serializeSwitchMonitor(index: Int): ByteArray = WireWriter(4).writeI32(index).toByteArray()
 
     fun serializeSpecialAction(action: SpecialKeyAction): ByteArray = byteArrayOf(action.code.toByte())
 
-    fun serializeFileListRequest(requestId: Long, remotePath: String): ByteArray = QDataStreamWriter()
-        .writeUInt(requestId)
-        .writeQString(remotePath)
+    fun serializeFileListRequest(requestId: Long, remotePath: String): ByteArray = WireWriter(64)
+        .writeU32(requestId)
+        .writeString(remotePath)
         .toByteArray()
 
     fun deserializeFileListResponse(data: ByteArray): FileListResponseMsg {
-        val r = QDataStreamReader(data)
-        val reqId = r.readUInt()
-        val currentPath = r.readQString()
-        val parentPath = r.readQString()
+        val r = WireReader(data)
+        val reqId = r.readU32()
+        val currentPath = r.readString()
+        val parentPath = r.readString()
         val ok = r.readBool()
-        val error = r.readQString()
-        val count = r.readUInt().toInt()
+        val error = r.readString()
+        val count = r.readU32().toInt()
         require(count in 0..200_000) { "Invalid file entry count: $count" }
         val entries = List(count) {
             RemoteFileEntry(
-                name = r.readQString(),
-                fullPath = r.readQString(),
+                name = r.readString(),
+                fullPath = r.readString(),
                 isDir = r.readBool(),
-                size = r.readLong(),
-                modifiedSecs = r.readLong(),
+                size = r.readI64(),
+                modifiedSecs = r.readI64(),
             )
         }
         return FileListResponseMsg(reqId, currentPath, parentPath, ok, error, entries)
     }
 
     fun serializeFileMkdirRequest(requestId: Long, parentPath: String, folderName: String): ByteArray =
-        QDataStreamWriter()
-            .writeUInt(requestId)
-            .writeQString(parentPath)
-            .writeQString(folderName)
+        WireWriter(64)
+            .writeU32(requestId)
+            .writeString(parentPath)
+            .writeString(folderName)
             .toByteArray()
 
     fun deserializeFileMkdirResponse(data: ByteArray): FileMkdirResponseMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return FileMkdirResponseMsg(
-            requestId = r.readUInt(),
+            requestId = r.readU32(),
             ok = r.readBool(),
-            error = r.readQString(),
+            error = r.readString(),
         )
     }
 
-    fun serializeFileTransferOffer(msg: FileTransferOfferMsg): ByteArray = QDataStreamWriter()
-        .writeUInt(msg.transferId)
+    fun serializeFileTransferOffer(msg: FileTransferOfferMsg): ByteArray = WireWriter(128)
+        .writeU32(msg.transferId)
         .writeBool(msg.isDownloadRequest)
-        .writeQString(msg.remotePath)
-        .writeQString(msg.fileName)
-        .writeLong(msg.fileSize)
+        .writeString(msg.remotePath)
+        .writeString(msg.fileName)
+        .writeI64(msg.fileSize)
         .toByteArray()
 
     fun deserializeFileTransferOffer(data: ByteArray): FileTransferOfferMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return FileTransferOfferMsg(
-            transferId = r.readUInt(),
+            transferId = r.readU32(),
             isDownloadRequest = r.readBool(),
-            remotePath = r.readQString(),
-            fileName = r.readQString(),
-            fileSize = r.readLong(),
+            remotePath = r.readString(),
+            fileName = r.readString(),
+            fileSize = r.readI64(),
         )
     }
 
-    fun serializeFileTransferAccept(msg: FileTransferAcceptMsg): ByteArray = QDataStreamWriter()
-        .writeUInt(msg.transferId)
+    fun serializeFileTransferAccept(msg: FileTransferAcceptMsg): ByteArray = WireWriter(128)
+        .writeU32(msg.transferId)
         .writeBool(msg.accepted)
-        .writeQString(msg.resolvedPath)
-        .writeLong(msg.fileSize)
-        .writeQString(msg.error)
+        .writeString(msg.resolvedPath)
+        .writeI64(msg.fileSize)
+        .writeString(msg.error)
         .toByteArray()
 
     fun deserializeFileTransferAccept(data: ByteArray): FileTransferAcceptMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return FileTransferAcceptMsg(
-            transferId = r.readUInt(),
+            transferId = r.readU32(),
             accepted = r.readBool(),
-            resolvedPath = r.readQString(),
-            fileSize = r.readLong(),
-            error = r.readQString(),
+            resolvedPath = r.readString(),
+            fileSize = r.readI64(),
+            error = r.readString(),
         )
     }
 
-    fun serializeFileTransferChunk(msg: FileTransferChunkMsg): ByteArray = QDataStreamWriter(24 + msg.data.size)
-        .writeUInt(msg.transferId)
-        .writeLong(msg.offset)
-        .writeQByteArray(msg.data)
+    fun serializeFileTransferChunk(msg: FileTransferChunkMsg): ByteArray = WireWriter(24 + msg.data.size)
+        .writeU32(msg.transferId)
+        .writeI64(msg.offset)
+        .writeBytes(msg.data)
         .toByteArray()
 
     fun deserializeFileTransferChunk(data: ByteArray): FileTransferChunkMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return FileTransferChunkMsg(
-            transferId = r.readUInt(),
-            offset = r.readLong(),
-            data = r.readQByteArray(),
+            transferId = r.readU32(),
+            offset = r.readI64(),
+            data = r.readBytes(),
         )
     }
 
-    fun serializeFileTransferComplete(msg: FileTransferCompleteMsg): ByteArray = QDataStreamWriter()
-        .writeUInt(msg.transferId)
+    fun serializeFileTransferComplete(msg: FileTransferCompleteMsg): ByteArray = WireWriter(128)
+        .writeU32(msg.transferId)
         .writeBool(msg.ok)
-        .writeQByteArray(msg.sha256)
-        .writeQString(msg.error)
+        .writeBytes(msg.sha256)
+        .writeString(msg.error)
         .toByteArray()
 
     fun deserializeFileTransferComplete(data: ByteArray): FileTransferCompleteMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return FileTransferCompleteMsg(
-            transferId = r.readUInt(),
+            transferId = r.readU32(),
             ok = r.readBool(),
-            sha256 = r.readQByteArray(128),
-            error = r.readQString(),
+            sha256 = r.readBytes(128),
+            error = r.readString(),
         )
     }
 
-    fun serializeFileTransferCancel(msg: FileTransferCancelMsg): ByteArray = QDataStreamWriter()
-        .writeUInt(msg.transferId)
-        .writeQString(msg.reason)
+    fun serializeFileTransferCancel(msg: FileTransferCancelMsg): ByteArray = WireWriter(64)
+        .writeU32(msg.transferId)
+        .writeString(msg.reason)
         .toByteArray()
 
     fun deserializeFileTransferCancel(data: ByteArray): FileTransferCancelMsg {
-        val r = QDataStreamReader(data)
+        val r = WireReader(data)
         return FileTransferCancelMsg(
-            transferId = r.readUInt(),
-            reason = r.readQString(),
+            transferId = r.readU32(),
+            reason = r.readString(),
         )
     }
 }

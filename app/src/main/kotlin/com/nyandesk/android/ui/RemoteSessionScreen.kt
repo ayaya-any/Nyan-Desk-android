@@ -35,6 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -46,8 +48,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -88,12 +88,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.MouseAction
 import com.nyandesk.android.core.QualityPreset
 import com.nyandesk.android.core.SpecialKeyAction
 import com.nyandesk.android.core.TouchControlMode
 import com.nyandesk.android.core.VideoCodecType
 import com.nyandesk.android.core.WindowsKeyCodes
+import com.nyandesk.android.media.OpusAudioDecoder
 import com.nyandesk.android.network.SessionPhase
 import java.util.Locale
 import kotlin.math.abs
@@ -510,7 +512,7 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
 
                             IconButton(onClick = { viewModel.session.setAudioMuted(!sessionState.audioMuted) }) {
                                 Icon(
-                                    imageVector = if (sessionState.audioMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                                    imageVector = if (sessionState.audioMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                                     contentDescription = "静音切换",
                                 )
                             }
@@ -622,6 +624,15 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
             ) {
                 Text("实时画面与操控调整", style = MaterialTheme.typography.titleLarge)
 
+                if (sessionState.hostIdentityFingerprint.isNotEmpty()) {
+                    Text(
+                        text = "ECDSA-P256 TOFU 已验证 · ${sessionState.hostIdentityFingerprint.take(23)}…",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
                 Text("视频编码", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VideoCodecType.entries.forEach { codec ->
@@ -653,6 +664,22 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                             label = { Text("$fps FPS") },
                         )
                     }
+                }
+
+                Text("音频编码", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (OpusAudioDecoder.isSupported()) {
+                        FilterChip(
+                            selected = controlPrefs.preferredAudioCodec == AudioCodecType.Opus,
+                            onClick = { viewModel.saveControlPreferences(controlPrefs.copy(preferredAudioCodec = AudioCodecType.Opus)) },
+                            label = { Text("Opus 48k") },
+                        )
+                    }
+                    FilterChip(
+                        selected = controlPrefs.preferredAudioCodec == AudioCodecType.ImaAdpcm,
+                        onClick = { viewModel.saveControlPreferences(controlPrefs.copy(preferredAudioCodec = AudioCodecType.ImaAdpcm)) },
+                        label = { Text("IMA-ADPCM") },
+                    )
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

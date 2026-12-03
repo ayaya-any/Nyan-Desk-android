@@ -5,8 +5,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import com.nyandesk.android.core.QDataStreamReader
 import com.nyandesk.android.core.VideoFrameMsg
+import com.nyandesk.android.core.WireReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.Inflater
@@ -55,9 +55,9 @@ class TileDeltaDecoder {
     fun decode(frame: VideoFrameMsg): Bitmap? {
         if (frame.width <= 0 || frame.height <= 0 || frame.payload.isEmpty()) return null
 
-        val reader = QDataStreamReader(frame.payload)
-        val flags = runCatching { reader.readUByte() }.getOrNull() ?: return null
-        val rectCount = runCatching { reader.readUShort() }.getOrNull() ?: return null
+        val reader = WireReader(frame.payload)
+        val flags = runCatching { reader.readU8() }.getOrNull() ?: return null
+        val rectCount = runCatching { reader.readU16() }.getOrNull() ?: return null
 
         var bmp = backingBitmap
         if (bmp == null || bmp.width != frame.width || bmp.height != frame.height || bmp.isRecycled) {
@@ -72,12 +72,12 @@ class TileDeltaDecoder {
 
         val c = canvas ?: return null
         for (i in 0 until rectCount) {
-            val x = runCatching { reader.readUShort() }.getOrNull() ?: return null
-            val y = runCatching { reader.readUShort() }.getOrNull() ?: return null
-            val w = runCatching { reader.readUShort() }.getOrNull() ?: return null
-            val h = runCatching { reader.readUShort() }.getOrNull() ?: return null
-            val fmt = runCatching { reader.readUByte() }.getOrNull() ?: return null
-            val tileBytes = runCatching { reader.readQByteArray() }.getOrNull() ?: return null
+            val x = runCatching { reader.readU16() }.getOrNull() ?: return null
+            val y = runCatching { reader.readU16() }.getOrNull() ?: return null
+            val w = runCatching { reader.readU16() }.getOrNull() ?: return null
+            val h = runCatching { reader.readU16() }.getOrNull() ?: return null
+            val fmt = runCatching { reader.readU8() }.getOrNull() ?: return null
+            val tileBytes = runCatching { reader.readBytes() }.getOrNull() ?: return null
 
             if (w <= 0 || h <= 0 || tileBytes.isEmpty()) continue
 

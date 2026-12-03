@@ -2,6 +2,7 @@ package com.nyandesk.android.core
 
 import android.content.Context
 import android.os.Build
+import com.nyandesk.android.media.OpusAudioDecoder
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -25,6 +26,8 @@ data class ServiceSettings(
     val relayPort: Int = ProtocolConstants.DEFAULT_RELAY_PORT,
     val accessKey: String = "",
     val preferP2p: Boolean = true,
+    val useTls: Boolean = false,
+    val certFingerprint: String = "",
 )
 
 data class ControlPreferences(
@@ -32,6 +35,7 @@ data class ControlPreferences(
     val qualityPreset: QualityPreset = QualityPreset.Balanced,
     val targetFps: Int = 30,
     val audioEnabled: Boolean = true,
+    val preferredAudioCodec: AudioCodecType = if (OpusAudioDecoder.isSupported()) AudioCodecType.Opus else AudioCodecType.ImaAdpcm,
     val clipboardEnabled: Boolean = true,
     val touchMode: TouchControlMode = TouchControlMode.Trackpad,
 ) {
@@ -41,6 +45,11 @@ data class ControlPreferences(
         targetFps = targetFps,
         audioEnabled = audioEnabled,
         clipboardEnabled = clipboardEnabled,
+        preferredAudioCodec = if (preferredAudioCodec == AudioCodecType.Opus && !OpusAudioDecoder.isSupported()) {
+            AudioCodecType.ImaAdpcm
+        } else {
+            preferredAudioCodec
+        },
     )
 }
 
@@ -72,6 +81,48 @@ class AppPreferences(context: Context) {
             prefs.edit().putString("client_name", value.trim()).apply()
         }
 
+    // ---- TOFU Trusted Host Identity Fingerprints (ECDSA-P256 SHA-256) ----
+
+    fun getTrustedHostFingerprint(hostKey: String): String? {
+        if (hostKey.isBlank()) return null
+        val map = loadTrustedHostsMap()
+        return map[hostKey]
+    }
+
+    fun trustHostFingerprint(hostKey: String, fingerprint: String) {
+        if (hostKey.isBlank() || fingerprint.isBlank()) return
+        val map = loadTrustedHostsMap().toMutableMap()
+        map[hostKey] = fingerprint
+        saveTrustedHostsMap(map)
+    }
+
+    fun clearTrustedHosts() {
+        prefs.edit().remove("tofu_trusted_hosts").apply()
+    }
+
+    fun trustedHostsCount(): Int = loadTrustedHostsMap().size
+
+    private fun loadTrustedHostsMap(): Map<String, String> {
+        val raw = prefs.getString("tofu_trusted_hosts", null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val out = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k, "")
+                if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveTrustedHostsMap(map: Map<String, String>) {
+        val obj = JSONObject()
+        for ((k, v) in map) obj.put(k, v)
+        prefs.edit().putString("tofu_trusted_hosts", obj.toString()).apply()
+    }
+
     fun loadServiceSettings(): ServiceSettings = ServiceSettings(
         enabled = prefs.getBoolean("svc_enabled", false),
         serverHost = prefs.getString("svc_host", "") ?: "",
@@ -81,6 +132,8 @@ class AppPreferences(context: Context) {
         relayPort = prefs.getInt("svc_relay_port", ProtocolConstants.DEFAULT_RELAY_PORT),
         accessKey = prefs.getString("svc_access_key", "") ?: "",
         preferP2p = prefs.getBoolean("svc_prefer_p2p", true),
+        useTls = prefs.getBoolean("svc_use_tls", false),
+        certFingerprint = prefs.getString("svc_cert_fp", "") ?: "",
     )
 
     fun saveServiceSettings(s: ServiceSettings) {
@@ -93,19 +146,25 @@ class AppPreferences(context: Context) {
             .putInt("svc_relay_port", s.relayPort)
             .putString("svc_access_key", s.accessKey)
             .putBoolean("svc_prefer_p2p", s.preferP2p)
+            .putBoolean("svc_use_tls", s.useTls)
+            .putString("svc_cert_fp", NyanCrypto.normalizeFingerprint(s.certFingerprint))
             .apply()
     }
 
-    fun loadControlPreferences(): ControlPreferences = ControlPreferences(
-        preferredCodec = VideoCodecType.fromCode(prefs.getInt("ctrl_codec", VideoCodecType.H264.code)),
-        qualityPreset = QualityPreset.fromCode(prefs.getInt("ctrl_quality", QualityPreset.Balanced.code)),
-        targetFps = prefs.getInt("ctrl_fps", 30),
-        audioEnabled = prefs.getBoolean("ctrl_audio", true),
-        clipboardEnabled = prefs.getBoolean("ctrl_clipboard", true),
-        touchMode = TouchControlMode.entries.getOrElse(prefs.getInt("ctrl_touch_mode", 0)) {
-            TouchControlMode.Trackpad
-        },
-    )
+    fun loadControlPreferences(): ControlPreferences {
+        val defaultAudioCodec = if (OpusAudioDecoder.isSupported()) AudioCodecType.Opus.code else AudioCodecType.ImaAdpcm.code
+        return ControlPreferences(
+            preferredCodec = VideoCodecType.fromCode(prefs.getInt("ctrl_codec", VideoCodecType.H264.code)),
+            qualityPreset = QualityPreset.fromCode(prefs.getInt("ctrl_quality", QualityPreset.Balanced.code)),
+            targetFps = prefs.getInt("ctrl_fps", 30),
+            audioEnabled = prefs.getBoolean("ctrl_audio", true),
+            preferredAudioCodec = AudioCodecType.fromCode(prefs.getInt("ctrl_audio_codec", defaultAudioCodec)),
+            clipboardEnabled = prefs.getBoolean("ctrl_clipboard", true),
+            touchMode = TouchControlMode.entries.getOrElse(prefs.getInt("ctrl_touch_mode", 0)) {
+                TouchControlMode.Trackpad
+            },
+        )
+    }
 
     fun saveControlPreferences(c: ControlPreferences) {
         prefs.edit()
@@ -113,6 +172,7 @@ class AppPreferences(context: Context) {
             .putInt("ctrl_quality", c.qualityPreset.code)
             .putInt("ctrl_fps", c.targetFps)
             .putBoolean("ctrl_audio", c.audioEnabled)
+            .putInt("ctrl_audio_codec", c.preferredAudioCodec.code)
             .putBoolean("ctrl_clipboard", c.clipboardEnabled)
             .putInt("ctrl_touch_mode", c.touchMode.ordinal)
             .apply()

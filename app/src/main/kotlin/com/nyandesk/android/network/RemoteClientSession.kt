@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.view.Surface
+import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.ClientHelloMsg
 import com.nyandesk.android.core.EcdhP256KeyPair
 import com.nyandesk.android.core.KeyEventMsg
@@ -24,6 +25,7 @@ import com.nyandesk.android.core.WindowsKeyCodes
 import com.nyandesk.android.media.AudioPlaybackEngine
 import com.nyandesk.android.media.H264HardwareDecoder
 import com.nyandesk.android.media.ImaAdpcmStereoDecoder
+import com.nyandesk.android.media.OpusAudioDecoder
 import com.nyandesk.android.media.TileDeltaDecoder
 import com.nyandesk.android.transfer.RemoteBrowserState
 import com.nyandesk.android.transfer.RemoteFileController
@@ -56,6 +58,7 @@ data class SessionStats(
     val fps: Int = 0,
     val mbps: Double = 0.0,
     val codecName: String = "等待画面",
+    val audioCodecName: String = "",
     val transportLabel: String = "",
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
@@ -67,6 +70,7 @@ data class SessionUiState(
     val errorText: String? = null,
     val remoteHostName: String = "",
     val remoteDeviceId: String = "",
+    val hostIdentityFingerprint: String = "",
     val permissions: SessionPermissions = SessionPermissions(),
     val monitors: List<MonitorInfo> = emptyList(),
     val activeMonitor: Int = 0,
@@ -77,14 +81,17 @@ data class SessionUiState(
 )
 
 /**
- * Full remote-control client session engine (Controller-only).
- * Handles Direct TCP & Rendezvous (P2P UDP / TCP Relay), ECDH-P256 + AES-256-GCM handshake,
- * hardware H.264 / Tile-Delta decoding, IMA-ADPCM audio playback, input, clipboard, and files.
+ * Full remote-control client session engine (Controller-only, NyanWire v2).
+ * Handles Direct IPv4/IPv6 TCP & Rendezvous (IPv6-first P2P UDP / TCP Relay),
+ * ECDSA-P256 TOFU host verification + ECDH-P256 + PBKDF2-HMAC-SHA256 + AES-256-GCM,
+ * hardware H.264 / Tile-Delta decoding, Opus 48 kbps & 10-byte IMA-ADPCM audio, input, clipboard, and files.
  */
 class RemoteClientSession(
     private val context: Context,
     private val clientNameProvider: () -> String,
     private val clientDeviceIdProvider: () -> String,
+    private val trustedHostLookup: (String) -> String? = { null },
+    private val trustHostRecorder: (String, String) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -106,6 +113,7 @@ class RemoteClientSession(
 
     private var ecdh: EcdhP256KeyPair? = null
     private var pendingKeys: SessionKeys? = null
+    private var targetHostHint: String = ""
     private var password: String = ""
     private var config: SessionConfigMsg = SessionConfigMsg()
 
@@ -125,14 +133,16 @@ class RemoteClientSession(
     @Volatile
     private var lastCodecName = "等待画面"
     @Volatile
+    private var lastAudioCodecName = ""
+    @Volatile
     private var lastClipboardHash = ByteArray(0)
 
     private val tileDecoder = TileDeltaDecoder()
     private val audioEngine = AudioPlaybackEngine()
+    private val opusDecoder = OpusAudioDecoder()
     private val h264Decoder = H264HardwareDecoder(
         onNeedKeyframe = { requestKeyframe() },
         onHardwareFailure = { reason ->
-            // Gracefully fall back to Tile-Delta if hardware H.264 fails on this device
             if (authenticated && config.preferredCodec == VideoCodecType.H264) {
                 updateSessionConfig(config.copy(preferredCodec = VideoCodecType.TileDelta))
                 _uiState.value = _uiState.value.copy(
@@ -154,18 +164,19 @@ class RemoteClientSession(
     ) {
         disconnect(silent = true)
         manualDisconnect.set(false)
+        this.targetHostHint = host.trim()
         this.password = password
         this.config = initialConfig
         _uiState.value = SessionUiState(
             phase = SessionPhase.Connecting,
-            statusText = "正在直连 $host:$port ...",
+            statusText = "正在直连 ${ReliableUdpChannel.formatEndpoint(host, port)} ...",
             config = initialConfig,
             activeVideoCodec = initialConfig.preferredCodec,
         )
 
         connectJob = scope.launch {
             try {
-                val transport = TcpByteTransport.connect(host.trim(), port)
+                val transport = TcpByteTransport.connect(host.trim().trim('[', ']'), port)
                 attachAndStart(transport)
             } catch (e: Exception) {
                 if (!manualDisconnect.get()) {
@@ -184,6 +195,7 @@ class RemoteClientSession(
     ) {
         disconnect(silent = true)
         manualDisconnect.set(false)
+        this.targetHostHint = targetDeviceId.trim()
         this.password = password
         this.config = initialConfig
         _uiState.value = SessionUiState(
@@ -241,6 +253,7 @@ class RemoteClientSession(
         ecdh = null
         pendingKeys = null
         audioEngine.stop()
+        opusDecoder.reset()
         h264Decoder.reset()
         tileDecoder.reset()
         _tileBitmap.value = null
@@ -255,6 +268,7 @@ class RemoteClientSession(
 
     fun destroy() {
         disconnect(silent = true)
+        opusDecoder.release()
         h264Decoder.release()
         scope.cancel()
     }
@@ -345,11 +359,6 @@ class RemoteClientSession(
         }
     }
 
-    /**
-     * Types arbitrary text onto the Windows desktop:
-     * - Pure ASCII uses direct VK keystrokes.
-     * - Non-ASCII (e.g., Chinese/emoji) syncs to remote clipboard and sends Ctrl+V seamlessly!
-     */
     fun sendText(text: String) {
         if (!authenticated || text.isEmpty()) return
         val allAsciiMapped = text.all { WindowsKeyCodes.mapAsciiChar(it) != null }
@@ -423,7 +432,7 @@ class RemoteClientSession(
 
         _uiState.value = _uiState.value.copy(
             phase = SessionPhase.Authenticating,
-            statusText = "已建立 ${conn.transportLabel} 通道，正在进行 ECDH-P256 安全握手...",
+            statusText = "已建立 ${conn.transportLabel} 通道，正在校验主机身份与安全握手...",
         )
 
         conn.start(
@@ -520,8 +529,39 @@ class RemoteClientSession(
             return
         }
         if (srv.protocolVersion != ProtocolConstants.PROTOCOL_VERSION) {
-            failSession("远端协议版本不匹配 (v${srv.protocolVersion})")
+            failSession("远端协议版本不匹配 (本地 NyanWire v${ProtocolConstants.PROTOCOL_VERSION}，远端 v${srv.protocolVersion})")
             return
+        }
+
+        // 1. Verify Host ECDSA-P256 long-term identity signature (anti-MITM)
+        if (srv.identityPubKey.size != 64 || srv.identitySignature.size != 64) {
+            failSession("远端主机未提供有效的 ECDSA-P256 长期身份签名")
+            return
+        }
+        val challengeHash = NyanCrypto.buildIdentityChallengeHash(
+            srv.serverEcdhPubKey,
+            srv.serverNonce,
+            srv.deviceId,
+        )
+        if (!NyanCrypto.verifyEcdsaP256Signature(srv.identityPubKey, challengeHash, srv.identitySignature)) {
+            failSession("远端主机身份签名校验失败，疑似中间人攻击 (MITM)！")
+            return
+        }
+
+        // 2. Enforce TOFU (Trust On First Use) fingerprint pinning
+        val fp = NyanCrypto.formatSha256Fingerprint(srv.identityPubKey)
+        val trustKey = srv.deviceId.ifBlank { targetHostHint }
+        val existingFp = trustedHostLookup(trustKey)
+        if (!existingFp.isNullOrBlank() && existingFp != fp) {
+            failSession(
+                "警告：主机 $trustKey 的长期身份指纹已变更，疑似中间人攻击！\n" +
+                    "已信任: ${existingFp.take(23)}\n当前: ${fp.take(23)}\n" +
+                    "（若目标主机已重装，请在「设置」中清除受信任主机指纹后重试）",
+            )
+            return
+        }
+        if (existingFp.isNullOrBlank() && trustKey.isNotBlank()) {
+            trustHostRecorder(trustKey, fp)
         }
 
         val pair = runCatching { EcdhP256KeyPair() }.getOrNull()
@@ -541,7 +581,8 @@ class RemoteClientSession(
         val keys = NyanCrypto.deriveSessionKeys(sharedSecret, srv.serverNonce, clientNonce)
         pendingKeys = keys
 
-        val tempDigest = NyanCrypto.sha256(password.toByteArray(StandardCharsets.UTF_8))
+        // PBKDF2-HMAC-SHA256 (10,000 iterations) password proofs matching Windows CNG
+        val tempDigest = NyanCrypto.hashTempPassword(password, srv.deviceId)
         val tempProof = NyanCrypto.computeAuthProof(keys.authKey, tempDigest, srv.serverNonce, clientNonce)
         val unattProof = if (srv.hasUnattendedPassword && srv.unattendedSalt.isNotEmpty()) {
             val unattDigest = NyanCrypto.hashPassword(password, srv.unattendedSalt)
@@ -563,7 +604,8 @@ class RemoteClientSession(
         _uiState.value = _uiState.value.copy(
             remoteHostName = srv.hostName,
             remoteDeviceId = srv.deviceId,
-            statusText = "正在验证访问密码...",
+            hostIdentityFingerprint = fp,
+            statusText = "主机身份已验证 (TOFU)，正在校验访问密码...",
         )
         connection?.sendMessage(MsgType.ClientHello, ProtocolCodec.serializeClientHello(cli))
     }
@@ -604,7 +646,6 @@ class RemoteClientSession(
             activeMonitor = res.activeMonitor,
         )
 
-        // Immediately send SessionConfig over encrypted channel
         conn.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(config))
         startBackgroundTimers()
     }
@@ -640,13 +681,26 @@ class RemoteClientSession(
         if (!config.audioEnabled || audioEngine.muted) return
         val af = runCatching { ProtocolCodec.deserializeAudioFrame(payload) }.getOrNull() ?: return
         when (af.codec) {
-            1 -> {
-                val pcm = ImaAdpcmStereoDecoder.decode(af.payload)
-                if (pcm != null) {
+            AudioCodecType.Opus.code -> {
+                val pcm = opusDecoder.decode(af.payload, af.sampleRate, af.channels)
+                if (pcm != null && pcm.isNotEmpty()) {
+                    lastAudioCodecName = "Opus"
                     audioEngine.playPcm16(pcm, af.sampleRate, af.channels)
                 }
             }
-            0 -> audioEngine.playRawPcm16Le(af.payload, af.sampleRate, af.channels)
+
+            AudioCodecType.ImaAdpcm.code -> {
+                val pcm = ImaAdpcmStereoDecoder.decode(af.payload)
+                if (pcm != null) {
+                    lastAudioCodecName = "ADPCM"
+                    audioEngine.playPcm16(pcm, af.sampleRate, af.channels)
+                }
+            }
+
+            AudioCodecType.PcmS16.code -> {
+                lastAudioCodecName = "PCM"
+                audioEngine.playRawPcm16Le(af.payload, af.sampleRate, af.channels)
+            }
         }
     }
 
@@ -654,7 +708,7 @@ class RemoteClientSession(
         pingJob?.cancel()
         pingJob = scope.launch {
             while (isActive && authenticated) {
-                connection?.sendMessage(MsgType.Ping, ProtocolCodec.serializePing(System.currentTimeMillis()))
+                connection?.sendMessage(MsgType.Ping, ProtocolCodec.serializePing(System.currentTimeMillis(), lastRttMs))
                 delay(2000)
             }
         }
@@ -675,6 +729,7 @@ class RemoteClientSession(
                         fps = fps,
                         mbps = mbps,
                         codecName = lastCodecName,
+                        audioCodecName = lastAudioCodecName,
                         transportLabel = conn.transportLabel,
                         videoWidth = lastVideoW,
                         videoHeight = lastVideoH,

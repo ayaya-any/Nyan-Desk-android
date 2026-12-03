@@ -11,12 +11,18 @@ import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.ArrayDeque
 import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 data class UdpEndpoint(
     val address: InetAddress,
@@ -25,7 +31,13 @@ data class UdpEndpoint(
 
 /**
  * NAT-punched P2P reliable ordered byte stream over UDP, wire-compatible with
- * `Nyan-Desk/src/network/ReliableUdpChannel.cpp` (Selective-Repeat ARQ + SACK + NAT keepalive).
+ * `Nyan-Desk/src/network/ReliableUdpChannel.cpp`.
+ *
+ * Protocol v2 upgrades:
+ * - IPv6-first candidate priority (`[ipv6]:port` parsing + `2000::/3` global unicast sorting)
+ * - RFC 6298 Jacobson/Karels EWMA RTT/RTO estimator
+ * - AIMD dynamic congestion window (`cwnd` 16..192 packets, slow start + congestion avoidance)
+ * - SACK fast-retransmit when >= 2 higher packets are selectively acknowledged
  */
 class ReliableUdpChannel(
     private val socket: DatagramSocket = DatagramSocket(),
@@ -34,7 +46,12 @@ class ReliableUdpChannel(
         const val MAGIC: Int = 0x4E55 // "NU"
         const val HEADER_SIZE: Int = 18
         const val MAX_CHUNK_SIZE: Int = 1160
-        const val WINDOW_SIZE: Long = 64L
+        const val MIN_CWND: Double = 16.0
+        const val INITIAL_CWND: Double = 32.0
+        const val INITIAL_SSTHRESH: Double = 64.0
+        const val MAX_CWND: Double = 192.0
+        const val MIN_RTO_MS: Double = 45.0
+        const val MAX_RTO_MS: Double = 600.0
 
         const val PKT_PUNCH = 1
         const val PKT_PUNCH_ACK = 2
@@ -43,23 +60,51 @@ class ReliableUdpChannel(
         const val PKT_KEEP_ALIVE = 5
         const val PKT_CLOSE = 6
 
+        fun formatEndpoint(ip: String, port: Int): String {
+            val clean = ip.trim().substringBefore('%')
+            return if (clean.contains(':') && !clean.startsWith('[')) {
+                "[$clean]:$port"
+            } else {
+                "$clean:$port"
+            }
+        }
+
+        private fun priorityBucket(addr: InetAddress): Int = when {
+            LanDiscovery.isGlobalUnicastIpv6(addr) -> 0
+            addr is Inet6Address -> 1
+            else -> 2
+        }
+
+        /** Parses IPv4 `"a.b.c.d:port"` and bracketed IPv6 `"[2001:db8::1]:port"`, sorting Global IPv6 first. */
         fun parseEndpoints(addrStrings: List<String>): List<UdpEndpoint> {
             val out = mutableListOf<UdpEndpoint>()
             val seen = HashSet<String>()
             for (raw in addrStrings) {
                 val s = raw.trim()
-                val colon = s.lastIndexOf(':')
-                if (colon <= 0) continue
-                val port = s.substring(colon + 1).toIntOrNull() ?: continue
+                if (s.isEmpty()) continue
+                val host: String
+                val portStr: String
+                if (s.startsWith('[')) {
+                    val close = s.indexOf(']')
+                    if (close <= 1 || close + 2 >= s.length || s[close + 1] != ':') continue
+                    host = s.substring(1, close)
+                    portStr = s.substring(close + 2)
+                } else {
+                    val firstColon = s.indexOf(':')
+                    val lastColon = s.lastIndexOf(':')
+                    if (firstColon <= 0 || firstColon != lastColon) continue
+                    host = s.substring(0, lastColon)
+                    portStr = s.substring(lastColon + 1)
+                }
+                val port = portStr.toIntOrNull() ?: continue
                 if (port !in 1..65535) continue
-                val host = s.substring(0, colon)
                 val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
-                val key = "${addr.hostAddress}:$port"
+                val key = "${addr.hostAddress?.substringBefore('%')}:$port"
                 if (seen.add(key)) {
                     out += UdpEndpoint(addr, port)
                 }
             }
-            return out
+            return out.sortedBy { priorityBucket(it.address) }
         }
 
         fun buildPacket(
@@ -105,6 +150,7 @@ class ReliableUdpChannel(
     private data class InFlightPacket(
         val seq: Long,
         val rawDatagram: ByteArray,
+        val firstSentMs: Long,
         var lastSentMs: Long,
         var retries: Int = 0,
     )
@@ -130,6 +176,19 @@ class ReliableUdpChannel(
     private var expectedRecvSeq: Long = 1L
     private var lastPeerActivityMs: Long = 0L
 
+    // RFC 6298 EWMA RTT/RTO & AIMD cwnd state
+    private var srttMs: Double = 40.0
+    private var rttvarMs: Double = 20.0
+    private var rtoMs: Double = 120.0
+    private var hasRttSample: Boolean = false
+    private var cwnd: Double = INITIAL_CWND
+    private var ssthresh: Double = INITIAL_SSTHRESH
+    private var lastCongestionEpochMs: Long = 0L
+
+    private val estimatedRttAtomic = AtomicInteger(0)
+    private val cwndAtomic = AtomicInteger(INITIAL_CWND.toInt())
+    private val pendingBytesAtomic = AtomicLong(0L)
+
     private val sendPending = ArrayDeque<ByteArray>()
     private val inFlight = TreeMap<Long, InFlightPacket>()
     private val recvReorder = TreeMap<Long, ByteArray>()
@@ -145,16 +204,15 @@ class ReliableUdpChannel(
     private var keepAliveJob: Job? = null
 
     override val transportKind: TransportKind = TransportKind.P2pUdp
-    override val peerAddress: String get() = remoteAddr?.hostAddress ?: ""
+    override val peerAddress: String get() = remoteAddr?.hostAddress?.substringBefore('%') ?: ""
     override val peerPort: Int get() = remotePort
     override val isOpen: Boolean get() = established && !closed.get()
+    override val pendingBytesToWrite: Long get() = pendingBytesAtomic.get()
 
     val localPort: Int get() = socket.localPort
+    val estimatedRttMs: Int get() = estimatedRttAtomic.get()
+    val currentCwnd: Int get() = cwndAtomic.get()
 
-    /**
-     * Performs simultaneous UDP hole punching against [candidates].
-     * Suspends until bidirectional punch succeeds or [timeoutMs] expires.
-     */
     suspend fun punch(
         scope: CoroutineScope,
         sessionToken: String,
@@ -233,6 +291,7 @@ class ReliableUdpChannel(
                 offset += len
             }
             flushSendWindowLocked()
+            updatePendingBytesLocked()
         }
         return true
     }
@@ -260,6 +319,7 @@ class ReliableUdpChannel(
             inFlight.clear()
             recvReorder.clear()
             bufferedPreAttachData.clear()
+            pendingBytesAtomic.set(0L)
         }
         closedCallback?.invoke()
     }
@@ -319,8 +379,9 @@ class ReliableUdpChannel(
                     continue
                 }
 
-                // Verify packet originates from punched peer
-                if (sender.hostAddress != remoteAddr?.hostAddress || senderPort != remotePort) {
+                if (sender.hostAddress?.substringBefore('%') != remoteAddr?.hostAddress?.substringBefore('%') ||
+                    senderPort != remotePort
+                ) {
                     continue
                 }
                 lastPeerActivityMs = System.currentTimeMillis()
@@ -382,8 +443,10 @@ class ReliableUdpChannel(
             }
         }
 
-        if (readyBytes != null && cb != null) {
-            cb!!.invoke(readyBytes!!)
+        val ready = readyBytes
+        val callback = cb
+        if (ready != null && callback != null) {
+            callback.invoke(ready)
         }
     }
 
@@ -394,20 +457,27 @@ class ReliableUdpChannel(
                 val now = System.currentTimeMillis()
                 synchronized(stateLock) {
                     var resent = 0
+                    var hadTimeoutLoss = false
                     val addr = remoteAddr
                     val port = remotePort
                     if (addr != null && port > 0) {
                         for (pkt in inFlight.values) {
-                            val rto = minOf(40L + pkt.retries * 35L, 300L)
+                            val backoff = 1.5.pow(minOf(pkt.retries, 4))
+                            val rto = minOf((rtoMs * backoff).toLong(), 1200L)
                             if (now - pkt.lastSentMs >= rto) {
                                 sendRaw(pkt.rawDatagram, addr, port)
                                 pkt.lastSentMs = now
                                 pkt.retries++
+                                hadTimeoutLoss = true
                                 if (++resent >= 16) break
                             }
                         }
                     }
+                    if (hadTimeoutLoss) {
+                        onCongestionEventLocked(now)
+                    }
                     flushSendWindowLocked()
+                    updatePendingBytesLocked()
                 }
             }
         }
@@ -430,6 +500,29 @@ class ReliableUdpChannel(
                 }
             }
         }
+    }
+
+    private fun updateRttSampleLocked(sampleMs: Long) {
+        val rtt = sampleMs.toDouble().coerceIn(1.0, 2000.0)
+        if (!hasRttSample) {
+            srttMs = rtt
+            rttvarMs = rtt * 0.5
+            hasRttSample = true
+        } else {
+            rttvarMs = 0.75 * rttvarMs + 0.25 * abs(srttMs - rtt)
+            srttMs = 0.875 * srttMs + 0.125 * rtt
+        }
+        rtoMs = (srttMs + maxOf(15.0, 4.0 * rttvarMs)).coerceIn(MIN_RTO_MS, MAX_RTO_MS)
+        estimatedRttAtomic.set(srttMs.roundToInt())
+    }
+
+    private fun onCongestionEventLocked(nowMs: Long) {
+        val minEpoch = maxOf(50L, srttMs.toLong())
+        if (nowMs - lastCongestionEpochMs < minEpoch) return
+        lastCongestionEpochMs = nowMs
+        ssthresh = maxOf(MIN_CWND, cwnd * 0.5)
+        cwnd = maxOf(MIN_CWND, cwnd * 0.7)
+        cwndAtomic.set(cwnd.toInt())
     }
 
     private fun computeSackMaskLocked(): Long {
@@ -457,32 +550,89 @@ class ReliableUdpChannel(
         if (port <= 0) return
         val now = System.currentTimeMillis()
         val sack = computeSackMaskLocked()
+        val effectiveCwnd = cwnd.toInt().coerceIn(MIN_CWND.toInt(), MAX_CWND.toInt())
 
-        while (sendPending.isNotEmpty() && (nextSendSeq - sendUnackedBase) < WINDOW_SIZE) {
+        while (sendPending.isNotEmpty() &&
+            inFlight.size < effectiveCwnd &&
+            (nextSendSeq - sendUnackedBase) < 256L
+        ) {
             val chunk = sendPending.removeFirst()
             val seq = nextSendSeq++
             val dgram = buildPacket(PKT_DATA, seq, expectedRecvSeq, sack, chunk)
             sendRaw(dgram, addr, port)
-            inFlight[seq] = InFlightPacket(seq, dgram, now)
+            inFlight[seq] = InFlightPacket(seq, dgram, firstSentMs = now, lastSentMs = now)
         }
     }
 
     private fun handleAckInfoLocked(cumAck: Long, sackMask: Long) {
+        val now = System.currentTimeMillis()
+        var newlyAcked = 0
+
         if (cumAck > sendUnackedBase) {
             sendUnackedBase = cumAck
             val it = inFlight.entries.iterator()
             while (it.hasNext()) {
-                if (it.next().key < cumAck) it.remove() else break
-            }
-        }
-        if (sackMask != 0L) {
-            for (bit in 0 until 32) {
-                if ((sackMask and (1L shl bit)) != 0L) {
-                    inFlight.remove(cumAck + 1L + bit)
+                val entry = it.next()
+                if (entry.key < cumAck) {
+                    if (entry.value.retries == 0 && entry.value.firstSentMs > 0L) {
+                        updateRttSampleLocked(now - entry.value.firstSentMs)
+                    }
+                    it.remove()
+                    newlyAcked++
+                } else {
+                    break
                 }
             }
         }
+
+        if (sackMask != 0L) {
+            for (bit in 0 until 32) {
+                if ((sackMask and (1L shl bit)) != 0L) {
+                    val removed = inFlight.remove(cumAck + 1L + bit)
+                    if (removed != null) {
+                        if (removed.retries == 0 && removed.firstSentMs > 0L) {
+                            updateRttSampleLocked(now - removed.firstSentMs)
+                        }
+                        newlyAcked++
+                    }
+                }
+            }
+
+            // Fast retransmit when >= 2 packets beyond cumAck are selectively ACKed
+            if (java.lang.Long.bitCount(sackMask and 0xFFFFFFFFL) >= 2) {
+                val hole = inFlight[cumAck]
+                val addr = remoteAddr
+                val port = remotePort
+                if (hole != null && addr != null && port > 0) {
+                    val minGap = maxOf(15L, (srttMs * 0.5).toLong())
+                    if (now - hole.lastSentMs >= minGap) {
+                        sendRaw(hole.rawDatagram, addr, port)
+                        hole.lastSentMs = now
+                        hole.retries++
+                        onCongestionEventLocked(now)
+                    }
+                }
+            }
+        }
+
+        // AIMD cwnd growth
+        if (newlyAcked > 0) {
+            repeat(newlyAcked) {
+                cwnd = if (cwnd < ssthresh) cwnd + 1.0 else cwnd + (1.0 / maxOf(1.0, cwnd))
+            }
+            cwnd = cwnd.coerceIn(MIN_CWND, MAX_CWND)
+            cwndAtomic.set(cwnd.toInt())
+        }
+
         flushSendWindowLocked()
+        updatePendingBytesLocked()
+    }
+
+    private fun updatePendingBytesLocked() {
+        var total = 0L
+        for (c in sendPending) total += c.size
+        for (p in inFlight.values) total += p.rawDatagram.size
+        pendingBytesAtomic.set(total)
     }
 
     private fun sendRaw(datagram: ByteArray, addr: InetAddress, port: Int) {

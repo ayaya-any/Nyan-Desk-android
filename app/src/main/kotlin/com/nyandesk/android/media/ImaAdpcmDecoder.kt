@@ -7,19 +7,18 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Stereo IMA-ADPCM decoder bit-for-bit compatible with `Nyan-Desk/src/codec/AudioCodec.cpp`.
+ * Stereo IMA-ADPCM decoder bit-for-bit compatible with `Nyan-Desk/src/codec/AudioCodec.cpp` (NyanWire v2).
  *
- * Packet header (12 bytes on x86_64 MSVC, little-endian):
- * - `[0..3]` uint32 frameCount
- * - `[4..5]` int16 predL
- * - `[6..7]` int16 predR
+ * Explicit 10-byte packed little-endian packet header (zero struct alignment padding):
+ * - `[0..3]` uint32 frameCount LE
+ * - `[4..5]` int16 predL LE
+ * - `[6..7]` int16 predR LE
  * - `[8]` uint8 indexL
  * - `[9]` uint8 indexR
- * - `[10..11]` 2-byte struct alignment padding
  * Followed by `(frameCount - 1)` bytes: low nibble = Left, high nibble = Right.
  */
 object ImaAdpcmStereoDecoder {
-    private const val HEADER_SIZE = 12
+    const val HEADER_SIZE = 10
 
     private val INDEX_TABLE = intArrayOf(
         -1, -1, -1, -1, 2, 4, 6, 8,
@@ -97,7 +96,6 @@ object ImaAdpcmStereoDecoder {
         bb.putShort(interleavedStereo[1])
         bb.put(0)
         bb.put(0)
-        bb.putShort(0) // 2-byte alignment padding
 
         val stL = State(interleavedStereo[0].toInt(), 0)
         val stR = State(interleavedStereo[1].toInt(), 0)

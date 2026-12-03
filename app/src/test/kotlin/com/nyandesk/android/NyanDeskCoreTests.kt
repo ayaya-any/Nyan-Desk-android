@@ -1,10 +1,12 @@
 package com.nyandesk.android
 
 import com.nyandesk.android.core.Aes256GcmCipher
+import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.AudioFrameMsg
 import com.nyandesk.android.core.AuthResultMsg
 import com.nyandesk.android.core.ClientHelloMsg
 import com.nyandesk.android.core.EcdhP256KeyPair
+import com.nyandesk.android.core.EcdsaP256IdentityKeyPair
 import com.nyandesk.android.core.FileTransferAcceptMsg
 import com.nyandesk.android.core.FileTransferChunkMsg
 import com.nyandesk.android.core.FileTransferCompleteMsg
@@ -24,7 +26,10 @@ import com.nyandesk.android.core.SessionPermissions
 import com.nyandesk.android.core.VideoCodecType
 import com.nyandesk.android.core.VideoFrameMsg
 import com.nyandesk.android.media.ImaAdpcmStereoDecoder
+import com.nyandesk.android.media.OpusAudioDecoder
 import com.nyandesk.android.media.TileDeltaDecoder
+import com.nyandesk.android.network.ByteTransport
+import com.nyandesk.android.network.LanDiscovery
 import com.nyandesk.android.network.ReliableUdpChannel
 import com.nyandesk.android.network.RendezvousClient
 import com.nyandesk.android.network.SecureConnection
@@ -79,7 +84,13 @@ class NyanDeskCoreTests {
         assertEquals(4, keys.s2cSalt.size)
         assertEquals(32, keys.authKey.size)
 
-        val pwDigest = NyanCrypto.sha256("test-pass-123".toByteArray(StandardCharsets.UTF_8))
+        val pwDigest = NyanCrypto.hashTempPassword("test-pass-123", "111222333")
+        val pwDigestSame = NyanCrypto.hashTempPassword("test-pass-123", "111222333")
+        val pwDigestOtherHost = NyanCrypto.hashTempPassword("test-pass-123", "999888777")
+        assertEquals(32, pwDigest.size)
+        assertArrayEquals(pwDigest, pwDigestSame)
+        assertFalse(pwDigest.contentEquals(pwDigestOtherHost))
+
         val proof1 = NyanCrypto.computeAuthProof(keys.authKey, pwDigest, serverNonce, clientNonce)
         val proof2 = NyanCrypto.computeAuthProof(keys.authKey, pwDigest, serverNonce, clientNonce)
         assertTrue(NyanCrypto.constantTimeEqual(proof1, proof2))
@@ -114,7 +125,41 @@ class NyanDeskCoreTests {
     }
 
     @Test
-    fun testQDataStreamAndProtocolRoundTrip() {
+    fun testEcdsaP256IdentityP1363AndPbkdf2() {
+        val hostId = EcdsaP256IdentityKeyPair()
+        assertEquals(64, hostId.publicKeyRaw64.size)
+        assertTrue(hostId.fingerprint.contains(':'))
+
+        val ecdhPub = NyanCrypto.randomBytes(64)
+        val nonce = NyanCrypto.randomBytes(32)
+        val challenge = NyanCrypto.buildIdentityChallengeHash(ecdhPub, nonce, "123456789")
+        assertEquals(32, challenge.size)
+
+        val sig64 = hostId.signHash(challenge)
+        assertEquals(64, sig64.size)
+        assertTrue(NyanCrypto.verifyEcdsaP256Signature(hostId.publicKeyRaw64, challenge, sig64))
+
+        // Tampered signature must fail
+        val badSig = sig64.copyOf()
+        badSig[7] = (badSig[7].toInt() xor 0xFF).toByte()
+        assertFalse(NyanCrypto.verifyEcdsaP256Signature(hostId.publicKeyRaw64, challenge, badSig))
+
+        // Tampered challenge must fail
+        val badChallenge = challenge.copyOf()
+        badChallenge[0] = (badChallenge[0].toInt() xor 0x01).toByte()
+        assertFalse(NyanCrypto.verifyEcdsaP256Signature(hostId.publicKeyRaw64, badChallenge, sig64))
+
+        // PBKDF2-HMAC-SHA256 RFC 6070 / NIST standard vector sanity (1 iteration matches HMAC-SHA256(pw, salt||1))
+        val salt = "salt".toByteArray(StandardCharsets.US_ASCII)
+        val dk1 = NyanCrypto.pbkdf2HmacSha256("password".toByteArray(StandardCharsets.US_ASCII), salt, 1, 32)
+        val expected1 = NyanCrypto.hmacSha256("password".toByteArray(StandardCharsets.US_ASCII), salt + byteArrayOf(0, 0, 0, 1))
+        assertArrayEquals(expected1, dk1)
+    }
+
+    @Test
+    fun testNyanWireV2ProtocolRoundTrip() {
+        assertEquals(2L, ProtocolConstants.PROTOCOL_VERSION)
+
         val srvHello = ServerHelloMsg(
             protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
             hostName = "Win11-桌面主机",
@@ -123,11 +168,16 @@ class NyanDeskCoreTests {
             serverNonce = ByteArray(32) { (it * 3).toByte() },
             unattendedSalt = ByteArray(16) { 0x5A },
             hasUnattendedPassword = true,
+            identityPubKey = ByteArray(64) { (it + 11).toByte() },
+            identitySignature = ByteArray(64) { (it + 29).toByte() },
         )
         val decodedSrv = ProtocolCodec.deserializeServerHello(ProtocolCodec.serializeServerHello(srvHello))
+        assertEquals(2L, decodedSrv.protocolVersion)
         assertEquals(srvHello.hostName, decodedSrv.hostName)
         assertEquals(srvHello.deviceId, decodedSrv.deviceId)
         assertArrayEquals(srvHello.serverEcdhPubKey, decodedSrv.serverEcdhPubKey)
+        assertArrayEquals(srvHello.identityPubKey, decodedSrv.identityPubKey)
+        assertArrayEquals(srvHello.identitySignature, decodedSrv.identitySignature)
         assertTrue(decodedSrv.hasUnattendedPassword)
 
         val auth = AuthResultMsg(
@@ -148,8 +198,19 @@ class NyanDeskCoreTests {
         assertEquals(1.5f, decodedAuth.monitors[0].dpiScale, 0.0001f)
         assertEquals(1, decodedAuth.activeMonitor)
 
-        val cfg = SessionConfigMsg(VideoCodecType.H264, QualityPreset.High, 60, audioEnabled = true, clipboardEnabled = true)
+        val cfg = SessionConfigMsg(
+            preferredCodec = VideoCodecType.H264,
+            quality = QualityPreset.High,
+            targetFps = 60,
+            audioEnabled = true,
+            clipboardEnabled = true,
+            preferredAudioCodec = AudioCodecType.Opus,
+        )
         assertEquals(cfg, ProtocolCodec.deserializeSessionConfig(ProtocolCodec.serializeSessionConfig(cfg)))
+
+        val pingBytes = ProtocolCodec.serializePing(1700000000123L, 42)
+        assertEquals(12, pingBytes.size)
+        assertEquals(1700000000123L, ProtocolCodec.deserializePong(pingBytes))
 
         val vf = VideoFrameMsg(99L, 123456789L, VideoCodecType.H264, 1920, 1080, 0, true, byteArrayOf(0, 0, 0, 1, 0x67, 0x42))
         val vf2 = ProtocolCodec.deserializeVideoFrame(ProtocolCodec.serializeVideoFrame(vf))
@@ -157,9 +218,10 @@ class NyanDeskCoreTests {
         assertEquals(vf.width, vf2.width)
         assertArrayEquals(vf.payload, vf2.payload)
 
-        val af = AudioFrameMsg(7L, 48000, 2, 1, byteArrayOf(1, 2, 3, 4))
+        val af = AudioFrameMsg(7L, 48000, 2, AudioCodecType.Opus.code, byteArrayOf(1, 2, 3, 4))
         val af2 = ProtocolCodec.deserializeAudioFrame(ProtocolCodec.serializeAudioFrame(af))
         assertEquals(af.sampleRate, af2.sampleRate)
+        assertEquals(AudioCodecType.Opus.code, af2.codec)
         assertArrayEquals(af.payload, af2.payload)
 
         val mouse = MouseEventMsg(MouseAction.WheelVertical, 0.25, 0.75, -120)
@@ -181,7 +243,7 @@ class NyanDeskCoreTests {
     }
 
     @Test
-    fun testImaAdpcmStereoCodecRoundTrip() {
+    fun testImaAdpcmPacked10ByteAndOpusHeadCsd0() {
         val frames = 960
         val pcm = ShortArray(frames * 2)
         for (i in 0 until frames) {
@@ -189,14 +251,14 @@ class NyanDeskCoreTests {
             pcm[i * 2 + 1] = (sin(2.0 * PI * 880.0 * i / 48000.0) * 14000.0).toInt().toShort()
         }
         val encoded = ImaAdpcmStereoDecoder.encode(pcm)
-        assertEquals(12 + (frames - 1), encoded.size) // 12-byte MSVC padded header + stereo nibbles
+        // Protocol v2 explicit 10-byte packed header (zero MSVC struct tail padding!)
+        assertEquals(ImaAdpcmStereoDecoder.HEADER_SIZE + (frames - 1), encoded.size)
         val decoded = ImaAdpcmStereoDecoder.decode(encoded)
         assertNotNull(decoded)
         assertEquals(pcm.size, decoded!!.size)
         assertEquals(pcm[0], decoded[0])
         assertEquals(pcm[1], decoded[1])
 
-        // Check steady-state RMS error (after initial 24-frame step-index adaptation)
         var sumSq = 0.0
         var count = 0
         for (i in 48 until pcm.size) {
@@ -206,6 +268,81 @@ class NyanDeskCoreTests {
         }
         val rms = kotlin.math.sqrt(sumSq / count)
         assertTrue("ADPCM steady-state RMS too high: $rms", rms < 500.0)
+
+        // Verify RFC 7845 19-byte OpusHead CSD-0 structure for Android MediaCodec
+        val csd0 = OpusAudioDecoder.buildOpusHeadCsd0(channels = 2, sampleRate = 48000)
+        assertEquals(19, csd0.size)
+        assertEquals("OpusHead", String(csd0, 0, 8, StandardCharsets.US_ASCII))
+        assertEquals(1, csd0[8].toInt())
+        assertEquals(2, csd0[9].toInt())
+        val rate = ByteBuffer.wrap(csd0, 12, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        assertEquals(48000, rate)
+    }
+
+    @Test
+    fun testIpv6BracketedEndpointParsingAndGlobalPriority() {
+        val eps = ReliableUdpChannel.parseEndpoints(
+            listOf(
+                "192.168.1.20:19528",
+                "[fe80::1]:19528",
+                "[2001:db8:abcd::42]:19528",
+                "127.0.0.1:19528",
+                "[2001:db8:abcd::42]:19528", // duplicate
+                "malformed-entry",
+            ),
+        )
+        assertEquals(4, eps.size)
+        assertTrue("Global unicast IPv6 must be sorted first", LanDiscovery.isGlobalUnicastIpv6(eps[0].address))
+        assertEquals(19528, eps[0].port)
+        assertEquals("[2001:db8::1]:19528", ReliableUdpChannel.formatEndpoint("2001:db8::1", 19528))
+        assertEquals("192.168.1.10:19528", ReliableUdpChannel.formatEndpoint("192.168.1.10", 19528))
+    }
+
+    @Test
+    fun testSecureConnectionPriorityPreemptionUnderBackpressure() {
+        val writtenTypes = mutableListOf<MsgType>()
+        var simulatedBacklog = SecureConnection.BULK_BACKPRESSURE_BYTES + 1024L
+
+        val fakeTransport = object : ByteTransport {
+            override val transportKind = TransportKind.P2pUdp
+            override val peerAddress = "127.0.0.1"
+            override val peerPort = 19528
+            override val isOpen = true
+            override val pendingBytesToWrite: Long get() = simulatedBacklog
+
+            override fun write(bytes: ByteArray): Boolean {
+                val rawType = ((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)
+                MsgType.fromCode(rawType)?.let { writtenTypes += it }
+                return true
+            }
+
+            override fun startReading(
+                scope: CoroutineScope,
+                onData: (ByteArray) -> Unit,
+                onClosed: () -> Unit,
+                onError: (String) -> Unit,
+            ) = Unit
+
+            override fun close() = Unit
+        }
+
+        val conn = SecureConnection(fakeTransport)
+        val key = NyanCrypto.randomBytes(32)
+        val salt = NyanCrypto.randomBytes(4)
+        conn.enableEncryption(key, salt, key, salt)
+
+        // Under >= 64 KB backpressure, Bulk chunks must stay parked while Critical MouseEvent sails immediately
+        assertTrue(conn.sendMessage(MsgType.FileTransferChunk, ByteArray(1024)))
+        assertTrue(conn.sendMessage(MsgType.FileTransferChunk, ByteArray(1024)))
+        assertEquals(0, writtenTypes.size)
+
+        assertTrue(conn.sendMessage(MsgType.MouseEvent, ProtocolCodec.serializeMouseEvent(MouseEventMsg())))
+        assertEquals(listOf(MsgType.MouseEvent), writtenTypes)
+
+        // Once backlog drops below 64 KB, parked Bulk chunks drain in order
+        simulatedBacklog = 0L
+        assertTrue(conn.flushOutgoing())
+        assertEquals(listOf(MsgType.MouseEvent, MsgType.FileTransferChunk, MsgType.FileTransferChunk), writtenTypes)
     }
 
     @Test
@@ -262,6 +399,7 @@ class NyanDeskCoreTests {
             assertTrue(chA.write(payload))
             val got = withTimeout(5000L) { doneB.await() }
             assertArrayEquals(payload, got)
+            assertTrue(chA.currentCwnd >= ReliableUdpChannel.MIN_CWND.toInt())
         } finally {
             chA.close()
             chB.close()
@@ -270,7 +408,7 @@ class NyanDeskCoreTests {
     }
 
     @Test
-    fun testSecureConnectionLoopbackEcdhEncryptedExchange() = runBlocking {
+    fun testSecureConnectionLoopbackEcdhEcdsaV2Exchange() = runBlocking {
         val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val acceptDeferred = async(Dispatchers.IO) { serverSocket.accept() }
@@ -282,8 +420,10 @@ class NyanDeskCoreTests {
         val clientConn = SecureConnection(TcpByteTransport(clientRaw, TransportKind.DirectTcp))
 
         try {
+            val serverIdentity = EcdsaP256IdentityKeyPair()
             val serverEcdh = EcdhP256KeyPair()
             val serverNonce = NyanCrypto.randomBytes(32)
+            val hostDeviceId = "111222333"
             val gotEncryptedMouse = CompletableDeferred<MouseEventMsg>()
 
             serverConn.start(
@@ -292,9 +432,10 @@ class NyanDeskCoreTests {
                     when (type) {
                         MsgType.ClientHello -> {
                             val cli = ProtocolCodec.deserializeClientHello(payload)
+                            assertEquals(ProtocolConstants.PROTOCOL_VERSION, cli.protocolVersion)
                             val shared = serverEcdh.deriveSharedSecret(cli.clientEcdhPubKey)
                             val keys = NyanCrypto.deriveSessionKeys(shared, serverNonce, cli.clientNonce)
-                            val expectedPw = NyanCrypto.sha256("nyan-pass".toByteArray(StandardCharsets.UTF_8))
+                            val expectedPw = NyanCrypto.hashTempPassword("nyan-pass", hostDeviceId)
                             val expectedProof = NyanCrypto.computeAuthProof(keys.authKey, expectedPw, serverNonce, cli.clientNonce)
                             assertTrue(NyanCrypto.constantTimeEqual(expectedProof, cli.tempPasswordProof))
                             serverConn.sendMessage(MsgType.AuthResult, ProtocolCodec.serializeAuthResult(AuthResultMsg(accepted = true)))
@@ -319,12 +460,17 @@ class NyanDeskCoreTests {
                     when (type) {
                         MsgType.ServerHello -> {
                             val srv = ProtocolCodec.deserializeServerHello(payload)
+                            assertEquals(ProtocolConstants.PROTOCOL_VERSION, srv.protocolVersion)
+                            // Verify Host ECDSA-P256 Identity Signature!
+                            val challenge = NyanCrypto.buildIdentityChallengeHash(srv.serverEcdhPubKey, srv.serverNonce, srv.deviceId)
+                            assertTrue(NyanCrypto.verifyEcdsaP256Signature(srv.identityPubKey, challenge, srv.identitySignature))
+
                             val cliEcdh = EcdhP256KeyPair()
                             val cliNonce = NyanCrypto.randomBytes(32)
                             val shared = cliEcdh.deriveSharedSecret(srv.serverEcdhPubKey)
                             val keys = NyanCrypto.deriveSessionKeys(shared, srv.serverNonce, cliNonce)
                             clientPendingKeys = keys
-                            val pwDigest = NyanCrypto.sha256("nyan-pass".toByteArray(StandardCharsets.UTF_8))
+                            val pwDigest = NyanCrypto.hashTempPassword("nyan-pass", srv.deviceId)
                             val proof = NyanCrypto.computeAuthProof(keys.authKey, pwDigest, srv.serverNonce, cliNonce)
                             clientConn.sendMessage(
                                 MsgType.ClientHello,
@@ -358,14 +504,17 @@ class NyanDeskCoreTests {
                 onError = {},
             )
 
+            val challenge = NyanCrypto.buildIdentityChallengeHash(serverEcdh.publicKeyRaw64, serverNonce, hostDeviceId)
             serverConn.sendMessage(
                 MsgType.ServerHello,
                 ProtocolCodec.serializeServerHello(
                     ServerHelloMsg(
                         hostName = "HostPC",
-                        deviceId = "111222333",
+                        deviceId = hostDeviceId,
                         serverEcdhPubKey = serverEcdh.publicKeyRaw64,
                         serverNonce = serverNonce,
+                        identityPubKey = serverIdentity.publicKeyRaw64,
+                        identitySignature = serverIdentity.signHash(challenge),
                     ),
                 ),
             )

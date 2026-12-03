@@ -26,11 +26,20 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 data class RendezvousStatus(
     val enabled: Boolean = false,
     val registered: Boolean = false,
+    val tlsEnabled: Boolean = false,
+    val peerTlsFingerprint: String = "",
     val statusText: String = "未启用中继服务",
     val natType: NatType = NatType.Unknown,
     val observedIp: String = "",
@@ -38,10 +47,11 @@ data class RendezvousStatus(
 )
 
 /**
- * Controller-only Rendezvous / Signaling + Dual-port UDP STUN + P2P/Relay connector
- * for `Nyan-Desk-Service`.
+ * Controller-only Rendezvous / Signaling + Dual-port UDP STUN + IPv6-first P2P/Relay connector
+ * for `Nyan-Desk-Service` (v1.2.0+).
  *
- * Registers with `host_enabled = false` because Android only performs remote control.
+ * Supports optional TLS 1.3 signaling with optional SHA-256 certificate fingerprint pinning,
+ * global IPv6 candidate advertisement, and automatic TCP Relay fallback.
  */
 class RendezvousClient(
     private val scope: CoroutineScope,
@@ -82,6 +92,8 @@ class RendezvousClient(
     @Volatile
     private var publicUdpAddr = ""
     @Volatile
+    private var peerTlsFingerprint = ""
+    @Volatile
     private var natType = NatType.Unknown
     @Volatile
     private var resolvedServerAddr: InetAddress? = null
@@ -115,6 +127,7 @@ class RendezvousClient(
             _status.value = RendezvousStatus(
                 enabled = newSettings.enabled,
                 registered = false,
+                tlsEnabled = newSettings.useTls,
                 statusText = if (newSettings.enabled) "未配置中继服务器地址" else "未启用中继服务",
             )
             return
@@ -124,7 +137,8 @@ class RendezvousClient(
         _status.value = RendezvousStatus(
             enabled = true,
             registered = false,
-            statusText = "正在连接服务 ${newSettings.serverHost}:${newSettings.signalPort} ...",
+            tlsEnabled = newSettings.useTls,
+            statusText = "正在${if (newSettings.useTls) " TLS " else ""}连接服务 ${newSettings.serverHost}:${newSettings.signalPort} ...",
         )
         connectionLoopJob = scope.launch(Dispatchers.IO) {
             runConnectionLoop()
@@ -159,19 +173,17 @@ class RendezvousClient(
         publicUdpAddr = ""
         primaryMapped = ""
         secondaryMapped = ""
+        peerTlsFingerprint = ""
         resolvedServerAddr = null
 
         _status.value = RendezvousStatus(
             enabled = settings.enabled,
             registered = false,
+            tlsEnabled = settings.useTls,
             statusText = "未连接中继服务",
         )
     }
 
-    /**
-     * Connects to a remote Windows host identified by its 9-digit [targetDeviceId]
-     * via P2P UDP hole punching (if [preferP2p] is true and NAT allows) with automatic TCP Relay fallback.
-     */
     suspend fun connectToDevice(
         targetDeviceId: String,
         preferP2p: Boolean,
@@ -192,7 +204,7 @@ class RendezvousClient(
             ensureWarmUdpSocket()
             probeStun()
             val localIps = JSONArray()
-            for (ip in LanDiscovery.localIpv4Addresses()) localIps.put(ip)
+            for (ip in LanDiscovery.localIpAddresses()) localIps.put(ip)
             val udpPort = synchronized(warmUdpLock) { warmUdp?.localPort ?: 0 }
 
             val req = JSONObject().apply {
@@ -226,6 +238,57 @@ class RendezvousClient(
         return outcome.getOrThrow()
     }
 
+    private fun openSignalingSocket(cfg: ServiceSettings): Socket {
+        val raw = Socket()
+        raw.tcpNoDelay = true
+        raw.keepAlive = true
+        raw.connect(InetSocketAddress(cfg.serverHost, cfg.signalPort), 6000)
+
+        if (!cfg.useTls) {
+            peerTlsFingerprint = ""
+            return raw
+        }
+
+        val expectedPin = NyanCrypto.normalizeFingerprint(cfg.certFingerprint)
+        var observedFp = ""
+        val trustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull()
+                    ?: throw CertificateException("服务端未提供 TLS 证书")
+                observedFp = NyanCrypto.formatSha256Fingerprint(leaf.encoded)
+                if (expectedPin.isNotEmpty() && !observedFp.equals(expectedPin, ignoreCase = true)) {
+                    throw CertificateException("TLS 证书 SHA-256 指纹不匹配（已拒绝连接）")
+                }
+            }
+
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+
+        val sslCtx = SSLContext.getInstance("TLS")
+        sslCtx.init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
+        val sslSocket = sslCtx.socketFactory.createSocket(raw, cfg.serverHost, cfg.signalPort, true) as SSLSocket
+        sslSocket.enabledProtocols = sslSocket.supportedProtocols.filter {
+            it == "TLSv1.3" || it == "TLSv1.2"
+        }.toTypedArray().ifEmpty { sslSocket.enabledProtocols }
+        sslSocket.soTimeout = 6000
+        sslSocket.startHandshake()
+        sslSocket.soTimeout = 0
+
+        if (observedFp.isEmpty()) {
+            val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
+            if (leaf != null) {
+                observedFp = NyanCrypto.formatSha256Fingerprint(leaf.encoded)
+            }
+        }
+        if (expectedPin.isNotEmpty() && !observedFp.equals(expectedPin, ignoreCase = true)) {
+            runCatching { sslSocket.close() }
+            throw CertificateException("TLS 证书 SHA-256 指纹校验失败")
+        }
+        peerTlsFingerprint = observedFp
+        return sslSocket
+    }
+
     private suspend fun runConnectionLoop() {
         while (running && scope.isActive) {
             val cfg = settings
@@ -234,13 +297,11 @@ class RendezvousClient(
                 _status.value = _status.value.copy(
                     enabled = true,
                     registered = false,
-                    statusText = "正在连接 ${cfg.serverHost}:${cfg.signalPort} ...",
+                    tlsEnabled = cfg.useTls,
+                    statusText = "正在${if (cfg.useTls) " TLS " else ""}连接 ${cfg.serverHost}:${cfg.signalPort} ...",
                 )
 
-                val sock = Socket()
-                sock.tcpNoDelay = true
-                sock.keepAlive = true
-                sock.connect(InetSocketAddress(cfg.serverHost, cfg.signalPort), 6000)
+                val sock = openSignalingSocket(cfg)
                 resolvedServerAddr = sock.inetAddress
                 signalSocket = sock
                 signalOut = DataOutputStream(sock.getOutputStream())
@@ -262,6 +323,7 @@ class RendezvousClient(
                     _status.value = _status.value.copy(
                         enabled = true,
                         registered = false,
+                        tlsEnabled = cfg.useTls,
                         statusText = "服务离线: ${e.message ?: "连接失败"}",
                     )
                 }
@@ -281,7 +343,7 @@ class RendezvousClient(
 
     private fun sendRegister(cfg: ServiceSettings) {
         val localIps = JSONArray()
-        for (ip in LanDiscovery.localIpv4Addresses()) localIps.put(ip)
+        for (ip in LanDiscovery.localIpAddresses()) localIps.put(ip)
         val udpPort = synchronized(warmUdpLock) { warmUdp?.localPort ?: 0 }
 
         val obj = JSONObject().apply {
@@ -337,10 +399,13 @@ class RendezvousClient(
                     obj.optInt("stun_secondary_port", 0).takeIf { it > 0 }?.let { effectiveStunSecondary = it }
 
                     probeStun()
+                    val tlsTag = if (settings.useTls) " (TLS)" else ""
                     _status.value = RendezvousStatus(
                         enabled = true,
                         registered = true,
-                        statusText = "已上线 · ${natType.label}",
+                        tlsEnabled = settings.useTls,
+                        peerTlsFingerprint = peerTlsFingerprint,
+                        statusText = "已上线$tlsTag · ${natType.label}",
                         natType = natType,
                         observedIp = observed,
                         publicUdpAddr = publicUdpAddr,
@@ -378,28 +443,29 @@ class RendezvousClient(
 
             "punch_coordinate" -> {
                 val role = obj.optString("role")
-                if (role != "client") return // Controller-only ignores host roles
+                if (role != "client") return
                 val token = obj.optString("session_token")
                 val peerPub = obj.optString("peer_public_udp_addr", "")
                 val timeoutMs = obj.optInt("punch_timeout_ms", 2800)
                 obj.optInt("relay_port", 0).takeIf { it > 0 }?.let { effectiveRelayPort = it }
                 val localArr = obj.optJSONArray("peer_local_udp_addrs")
                 val allAddrs = buildList {
-                    if (peerPub.isNotBlank()) add(peerPub)
                     if (localArr != null) {
                         for (i in 0 until localArr.length()) {
                             localArr.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
                         }
                     }
+                    if (peerPub.isNotBlank()) add(peerPub)
                 }
                 val attempt = currentAttempt ?: return
                 attempt.activePunchToken = token
-                attempt.onStatus("正在尝试 P2P UDP NAT 打洞直连...")
+                attempt.onStatus("正在尝试 IPv6/IPv4 P2P UDP NAT 打洞直连...")
 
                 scope.launch(Dispatchers.IO) {
                     val sock = takeWarmUdpSocket()
                     val channel = ReliableUdpChannel(sock)
                     attempt.activePunchChannel = channel
+                    // parseEndpoints sorts Global IPv6 candidates FIRST!
                     val candidates = ReliableUdpChannel.parseEndpoints(allAddrs)
                     val ok = channel.punch(scope, token, candidates, timeoutMs)
                     if (ok) {
@@ -503,7 +569,6 @@ class RendezvousClient(
             warmUdp = null
             existing ?: DatagramSocket()
         }
-        // Prepare a fresh warm socket for subsequent sessions
         ensureWarmUdpSocket()
         probeStun()
         return taken
@@ -543,7 +608,6 @@ class RendezvousClient(
         val buf = ByteArray(1024)
         val pkt = DatagramPacket(buf, buf.size)
         while (running && !sock.isClosed) {
-            // Stop reading once socket was handed off to ReliableUdpChannel
             if (synchronized(warmUdpLock) { warmUdp !== sock }) break
             try {
                 pkt.length = buf.size
@@ -567,7 +631,7 @@ class RendezvousClient(
             val pubPort = json.optInt("public_port", 0)
             if (pubIp.isBlank() || pubPort <= 0) continue
 
-            val mapped = "$pubIp:$pubPort"
+            val mapped = ReliableUdpChannel.formatEndpoint(pubIp, pubPort)
             if (txId == txPrimary) {
                 primaryMapped = mapped
                 publicUdpAddr = mapped
@@ -584,10 +648,11 @@ class RendezvousClient(
             }
 
             if (_status.value.registered && natType != prev) {
+                val tlsTag = if (settings.useTls) " (TLS)" else ""
                 _status.value = _status.value.copy(
                     natType = natType,
                     publicUdpAddr = publicUdpAddr,
-                    statusText = "已上线 · ${natType.label}",
+                    statusText = "已上线$tlsTag · ${natType.label}",
                 )
                 sendHeartbeat()
             }

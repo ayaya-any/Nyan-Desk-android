@@ -14,6 +14,8 @@ import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
@@ -86,7 +88,7 @@ class LanDiscovery(
                 if (devId.isBlank() || devId == selfDeviceId()) continue
                 if (!json.optBoolean("hostEnabled", true)) continue
 
-                val ip = pkt.address?.hostAddress ?: continue
+                val ip = pkt.address?.hostAddress?.substringBefore('%') ?: continue
                 val peer = DiscoveredLanPeer(
                     deviceId = devId,
                     hostName = json.optString("hostName", ip).ifBlank { ip },
@@ -132,6 +134,51 @@ class LanDiscovery(
     }
 
     companion object {
+        /** Returns true iff [addr] is a Global Unicast IPv6 address (`2000::/3`, excluding link-local/ULA/loopback). */
+        fun isGlobalUnicastIpv6(addr: InetAddress): Boolean {
+            if (addr !is Inet6Address) return false
+            if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress ||
+                addr.isAnyLocalAddress || addr.isSiteLocalAddress
+            ) {
+                return false
+            }
+            val b = addr.address
+            if (b.size != 16) return false
+            val first = b[0].toInt() and 0xFF
+            // Exclude fc00::/7 Unique Local Addresses and require 2000::/3 Global Unicast
+            if ((first and 0xFE) == 0xFC) return false
+            return (first and 0xE0) == 0x20
+        }
+
+        /** Returns Global Unicast IPv6 addresses FIRST, followed by non-loopback IPv4 addresses. */
+        fun localIpAddresses(): List<String> {
+            val ipv6 = LinkedHashSet<String>()
+            val ipv4 = LinkedHashSet<String>()
+            runCatching {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+                while (ifaces.hasMoreElements()) {
+                    val iface = ifaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (isGlobalUnicastIpv6(addr)) {
+                            addr.hostAddress?.substringBefore('%')?.takeIf { it.isNotBlank() }?.let { ipv6 += it }
+                        } else if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (!ip.startsWith("169.254.")) {
+                                ipv4 += ip
+                            }
+                        }
+                    }
+                }
+            }
+            val combined = ArrayList<String>(ipv6.size + ipv4.size)
+            combined.addAll(ipv6)
+            combined.addAll(ipv4)
+            return combined.ifEmpty { listOf("127.0.0.1") }
+        }
+
         fun localIpv4Addresses(): List<String> {
             val out = mutableListOf<String>()
             runCatching {

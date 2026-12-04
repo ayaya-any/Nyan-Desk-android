@@ -1,5 +1,6 @@
 package com.nyandesk.android.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +77,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -83,6 +85,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nyandesk.android.R
 import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.ConnectionMode
 import com.nyandesk.android.core.ControlPreferences
@@ -123,11 +126,10 @@ fun HomeScreen(viewModel: MainViewModel) {
             CenterAlignedTopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.DesktopWindows,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(24.dp),
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_nyan_brand),
+                            contentDescription = "Nyan-Desk",
+                            modifier = Modifier.size(32.dp),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text("Nyan-Desk", fontWeight = FontWeight.Bold)

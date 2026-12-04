@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist Nyan-chan cat-ear & wink gentle-smile silhouette for Android 13+ Material You Themed Icons -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,47 L31,32 C31,30 33,29 35,30 L45,38 C48,37 51,36.5 54,36.5 C57,36.5 60,37 63,38 L73,30 C75,29 77,30 77,32 L74,47 C76.5,51 77.5,55.5 76.5,60.5 C74.5,70 65.5,76.5 54,76.5 C42.5,76.5 33.5,70 31.5,60.5 C30.5,55.5 31.5,51 34,47 Z"
+        android:strokeWidth="4.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <!-- Left eye happy wink arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M40.5,56.5 Q45,52.2 49.5,56.5"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Right eye bright dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M63,56m-3.4,0a3.4,3.4 0,1 1,6.8 0a3.4,3.4 0,1 1,-6.8 0" />
+    <!-- Gentle curved smile (matching V3-B non-w mouth) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M49.5,63.2 Q54,67.5 58.5,63.2"
+        android:strokeWidth="2.8"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+</vector>

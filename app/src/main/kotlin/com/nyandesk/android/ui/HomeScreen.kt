@@ -129,7 +129,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                         Image(
                             painter = painterResource(id = R.drawable.ic_nyan_brand),
                             contentDescription = "Nyan-Desk",
-                            modifier = Modifier.size(32.dp),
+                            modifier = Modifier.size(36.dp),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text("Nyan-Desk", fontWeight = FontWeight.Bold)

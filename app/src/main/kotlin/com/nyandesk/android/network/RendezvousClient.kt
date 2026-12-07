@@ -35,6 +35,12 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
+data class AccountLoginResult(
+    val sessionToken: String,
+    val username: String,
+    val displayName: String,
+)
+
 data class RendezvousStatus(
     val enabled: Boolean = false,
     val registered: Boolean = false,
@@ -44,6 +50,10 @@ data class RendezvousStatus(
     val natType: NatType = NatType.Unknown,
     val observedIp: String = "",
     val publicUdpAddr: String = "",
+    val accountLoggedIn: Boolean = false,
+    val accountUsername: String = "",
+    val accountDisplayName: String = "",
+    val accountAuthRequired: Boolean = false,
 )
 
 /**
@@ -57,6 +67,7 @@ class RendezvousClient(
     private val scope: CoroutineScope,
     private val deviceIdProvider: () -> String,
     private val clientNameProvider: () -> String,
+    private val onAccountSessionInvalidated: (String) -> Unit = {},
 ) {
     private val _status = MutableStateFlow(RendezvousStatus())
     val status: StateFlow<RendezvousStatus> = _status.asStateFlow()
@@ -116,6 +127,10 @@ class RendezvousClient(
     @Volatile
     private var currentAttempt: PendingConnectAttempt? = null
 
+    private val loginLock = Any()
+    @Volatile
+    private var pendingLogin: CompletableDeferred<Result<AccountLoginResult>>? = null
+
     fun configureAndStart(newSettings: ServiceSettings) {
         stop()
         settings = newSettings
@@ -169,6 +184,11 @@ class RendezvousClient(
             currentAttempt = null
         }
 
+        synchronized(loginLock) {
+            pendingLogin?.complete(Result.failure(IllegalStateException("中继服务已停止")))
+            pendingLogin = null
+        }
+
         natType = NatType.Unknown
         publicUdpAddr = ""
         primaryMapped = ""
@@ -181,6 +201,123 @@ class RendezvousClient(
             registered = false,
             tlsEnabled = settings.useTls,
             statusText = "未连接中继服务",
+        )
+    }
+
+    suspend fun loginAccount(username: String, password: String): Result<AccountLoginResult> {
+        val cfg = settings
+        if (!cfg.isRelayConfigured) {
+            return Result.failure(IllegalStateException("请先配置并启用中继服务器"))
+        }
+        val cleanUser = username.trim()
+        if (cleanUser.isEmpty() || password.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请输入用户名和密码"))
+        }
+
+        val reqObj = JSONObject().apply {
+            put("type", "account_login")
+            put("username", cleanUser)
+            put("password", password)
+            if (cfg.accessKey.isNotEmpty()) {
+                put("access_key_hash", NyanCrypto.hashServiceAccessKey(cfg.accessKey))
+            }
+        }
+
+        val hasLiveSocket = signalSocket?.let { !it.isClosed && it.isConnected } == true && signalOut != null
+        val outcome = if (hasLiveSocket) {
+            val deferred = CompletableDeferred<Result<AccountLoginResult>>()
+            synchronized(loginLock) {
+                pendingLogin?.complete(Result.failure(IllegalStateException("已发起新的登录请求")))
+                pendingLogin = deferred
+            }
+            withContext(Dispatchers.IO) {
+                sendSignalJson(reqObj)
+            }
+            try {
+                withTimeout(10_000L) { deferred.await() }
+            } catch (e: Exception) {
+                synchronized(loginLock) {
+                    if (pendingLogin === deferred) pendingLogin = null
+                }
+                Result.failure(IllegalStateException("登录超时，请检查中继服务器连接", e))
+            }
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val sock = openSignalingSocket(cfg)
+                    sock.use { s ->
+                        s.soTimeout = 10_000
+                        val out = DataOutputStream(s.getOutputStream())
+                        val input = DataInputStream(s.getInputStream())
+                        val body = reqObj.toString().toByteArray(StandardCharsets.UTF_8)
+                        out.writeInt(body.size)
+                        out.write(body)
+                        out.flush()
+
+                        val len = input.readInt()
+                        if (len <= 0 || len > 512 * 1024) {
+                            throw IllegalStateException("服务端响应异常")
+                        }
+                        val respBytes = ByteArray(len)
+                        input.readFully(respBytes)
+                        val resp = JSONObject(String(respBytes, StandardCharsets.UTF_8))
+                        if (resp.optBoolean("ok", false)) {
+                            AccountLoginResult(
+                                sessionToken = resp.optString("session_token", ""),
+                                username = resp.optString("username", cleanUser),
+                                displayName = resp.optString("display_name", cleanUser),
+                            )
+                        } else {
+                            throw IllegalStateException(resp.optString("error", "账号登录失败"))
+                        }
+                    }
+                }
+            }
+        }
+
+        outcome.onSuccess { res ->
+            settings = settings.copy(
+                accountToken = res.sessionToken,
+                accountUsername = res.username,
+                accountDisplayName = res.displayName,
+            )
+            _status.value = _status.value.copy(
+                accountLoggedIn = true,
+                accountUsername = res.username,
+                accountDisplayName = res.displayName,
+            )
+            if (signalSocket?.let { !it.isClosed && it.isConnected } == true && signalOut != null) {
+                withContext(Dispatchers.IO) {
+                    sendRegister(settings)
+                }
+            }
+        }
+        return outcome
+    }
+
+    suspend fun logoutAccount() {
+        val prevTok = settings.accountToken
+        settings = settings.copy(
+            accountToken = "",
+            accountUsername = "",
+            accountDisplayName = "",
+        )
+        withContext(Dispatchers.IO) {
+            if (signalSocket?.let { !it.isClosed && it.isConnected } == true && signalOut != null) {
+                val req = JSONObject().apply {
+                    put("type", "account_logout")
+                    if (prevTok.isNotBlank()) put("account_token", prevTok)
+                }
+                sendSignalJson(req)
+            }
+        }
+        val needAuth = _status.value.accountAuthRequired
+        _status.value = _status.value.copy(
+            registered = if (needAuth) false else _status.value.registered,
+            accountLoggedIn = false,
+            accountUsername = "",
+            accountDisplayName = "",
+            statusText = if (needAuth) "已退出账号（服务端要求登录普通成员账号）" else _status.value.statusText,
         )
     }
 
@@ -359,6 +496,9 @@ class RendezvousClient(
             if (cfg.accessKey.isNotEmpty()) {
                 put("access_key_hash", NyanCrypto.hashServiceAccessKey(cfg.accessKey))
             }
+            if (cfg.accountToken.isNotBlank()) {
+                put("account_token", cfg.accountToken)
+            }
         }
         sendSignalJson(obj)
     }
@@ -390,25 +530,60 @@ class RendezvousClient(
 
     private fun handleServerSignal(obj: JSONObject) {
         when (obj.optString("type")) {
+            "account_login_ack" -> {
+                val ok = obj.optBoolean("ok", false)
+                val deferred = synchronized(loginLock) {
+                    val d = pendingLogin
+                    pendingLogin = null
+                    d
+                }
+                if (ok) {
+                    val res = AccountLoginResult(
+                        sessionToken = obj.optString("session_token", ""),
+                        username = obj.optString("username", ""),
+                        displayName = obj.optString("display_name", obj.optString("username", "")),
+                    )
+                    deferred?.complete(Result.success(res))
+                } else {
+                    val err = obj.optString("error", "账号登录失败")
+                    deferred?.complete(Result.failure(IllegalStateException(err)))
+                }
+            }
+
+            "account_logout_ack" -> {
+                if (!_status.value.accountAuthRequired && running) {
+                    sendRegister(settings)
+                }
+            }
+
             "register_ack" -> {
                 val ok = obj.optBoolean("ok", false)
+                val authRequired = obj.optBoolean("account_auth_required", false)
+                val accountInvalid = obj.optBoolean("account_invalid", false)
                 if (ok) {
                     val observed = obj.optString("observed_ip", "")
                     obj.optInt("relay_port", 0).takeIf { it > 0 }?.let { effectiveRelayPort = it }
                     obj.optInt("stun_primary_port", 0).takeIf { it > 0 }?.let { effectiveStunPrimary = it }
                     obj.optInt("stun_secondary_port", 0).takeIf { it > 0 }?.let { effectiveStunSecondary = it }
 
+                    val accUser = obj.optString("account_username", "")
+                    val accDisplay = obj.optString("account_display_name", accUser)
                     probeStun()
                     val tlsTag = if (settings.useTls) " (TLS)" else ""
+                    val userTag = if (accUser.isNotBlank()) " · @$accUser" else ""
                     _status.value = RendezvousStatus(
                         enabled = true,
                         registered = true,
                         tlsEnabled = settings.useTls,
                         peerTlsFingerprint = peerTlsFingerprint,
-                        statusText = "已上线$tlsTag · ${natType.label}",
+                        statusText = "已上线$tlsTag$userTag · ${natType.label}",
                         natType = natType,
                         observedIp = observed,
                         publicUdpAddr = publicUdpAddr,
+                        accountLoggedIn = accUser.isNotBlank(),
+                        accountUsername = accUser,
+                        accountDisplayName = accDisplay,
+                        accountAuthRequired = authRequired,
                     )
 
                     heartbeatJob?.cancel()
@@ -423,10 +598,22 @@ class RendezvousClient(
                     }
                 } else {
                     val err = obj.optString("error", "服务注册失败")
+                    if (accountInvalid) {
+                        settings = settings.copy(
+                            accountToken = "",
+                            accountUsername = "",
+                            accountDisplayName = "",
+                        )
+                        onAccountSessionInvalidated(err)
+                    }
                     _status.value = _status.value.copy(
                         enabled = true,
                         registered = false,
                         statusText = err,
+                        accountLoggedIn = if (accountInvalid) false else _status.value.accountLoggedIn,
+                        accountUsername = if (accountInvalid) "" else _status.value.accountUsername,
+                        accountDisplayName = if (accountInvalid) "" else _status.value.accountDisplayName,
+                        accountAuthRequired = authRequired,
                     )
                 }
             }

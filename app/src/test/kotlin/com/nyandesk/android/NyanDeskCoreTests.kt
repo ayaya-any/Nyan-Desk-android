@@ -21,6 +21,7 @@ import com.nyandesk.android.core.ProtocolCodec
 import com.nyandesk.android.core.ProtocolConstants
 import com.nyandesk.android.core.QualityPreset
 import com.nyandesk.android.core.ServerHelloMsg
+import com.nyandesk.android.core.ServiceSettings
 import com.nyandesk.android.core.SessionConfigMsg
 import com.nyandesk.android.core.SessionPermissions
 import com.nyandesk.android.core.VideoCodecType
@@ -528,5 +529,35 @@ class NyanDeskCoreTests {
             serverConn.close()
             ioScope.cancel()
         }
+    }
+
+    @Test
+    fun testServiceSettingsRelayConfigurationGatesAccountEntry() {
+        // Default: relay disabled -> client account entry must NOT show
+        val defaultCfg = ServiceSettings()
+        assertFalse(defaultCfg.isRelayConfigured)
+        assertFalse(defaultCfg.hasAccountSession)
+
+        // Relay enabled but blank host -> must NOT show
+        val blankHost = ServiceSettings(enabled = true, serverHost = "   ")
+        assertFalse(blankHost.isRelayConfigured)
+
+        // Host provided but relay disabled -> must NOT show
+        val disabledWithHost = ServiceSettings(enabled = false, serverHost = "relay.example.com")
+        assertFalse(disabledWithHost.isRelayConfigured)
+
+        // Relay enabled AND non-blank host -> client account entry shows
+        val configured = ServiceSettings(enabled = true, serverHost = "relay.example.com")
+        assertTrue(configured.isRelayConfigured)
+        assertFalse(configured.hasAccountSession)
+
+        // With member session
+        val signedIn = configured.copy(
+            accountToken = "abcdef0123456789",
+            accountUsername = "alice",
+            accountDisplayName = "爱丽丝",
+        )
+        assertTrue(signedIn.isRelayConfigured)
+        assertTrue(signedIn.hasAccountSession)
     }
 }

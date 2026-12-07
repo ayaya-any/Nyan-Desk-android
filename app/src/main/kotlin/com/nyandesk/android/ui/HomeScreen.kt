@@ -23,6 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDone
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Save
@@ -41,6 +44,7 @@ import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -54,6 +58,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -66,6 +71,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -117,9 +123,25 @@ fun HomeScreen(viewModel: MainViewModel) {
     val lanPeers by viewModel.lanPeers.collectAsState()
     val clientName by viewModel.clientName.collectAsState()
     val trustedHostsCount by viewModel.trustedHostsCount.collectAsState()
+    val accountNotice by viewModel.accountNotice.collectAsState()
 
     var pendingLanPeer by remember { mutableStateOf<DiscoveredLanPeer?>(null) }
     var pendingRecent by remember { mutableStateOf<RecentConnection?>(null) }
+    var showAccountDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(accountNotice) {
+        accountNotice?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearAccountNotice()
+        }
+    }
+
+    // Close account dialog automatically if relay service gets disabled/unconfigured
+    LaunchedEffect(serviceSettings.isRelayConfigured) {
+        if (!serviceSettings.isRelayConfigured) {
+            showAccountDialog = false
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -133,6 +155,26 @@ fun HomeScreen(viewModel: MainViewModel) {
                         )
                         Spacer(Modifier.width(8.dp))
                         Text("Nyan-Desk", fontWeight = FontWeight.Bold)
+                    }
+                },
+                actions = {
+                    // Client account entry is ONLY shown when Relay Service is configured
+                    if (serviceSettings.isRelayConfigured) {
+                        IconButton(onClick = { showAccountDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccountCircle,
+                                contentDescription = if (serviceSettings.hasAccountSession) {
+                                    "成员账号 ${serviceSettings.accountUsername}"
+                                } else {
+                                    "登录普通成员账号"
+                                },
+                                tint = when {
+                                    serviceSettings.hasAccountSession -> StatusGreen
+                                    rendezvousStatus.accountAuthRequired -> StatusAmber
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
                     }
                 },
             )
@@ -168,10 +210,12 @@ fun HomeScreen(viewModel: MainViewModel) {
         ) {
             when (selectedTab) {
                 0 -> ConnectTab(
+                    serviceSettings = serviceSettings,
                     rendezvousStatus = rendezvousStatus,
                     controlPrefs = controlPrefs,
                     recentConnections = recentConnections,
                     onOpenSettings = { selectedTab = 2 },
+                    onOpenAccountDialog = { showAccountDialog = true },
                     onUpdateControlPrefs = { viewModel.saveControlPreferences(it) },
                     onConnectDeviceId = { id, pw -> viewModel.connectByDeviceId(id, pw) },
                     onConnectDirect = { host, port, pw -> viewModel.connectDirect(host, port, pw) },
@@ -196,6 +240,11 @@ fun HomeScreen(viewModel: MainViewModel) {
                     onSaveService = {
                         viewModel.saveServiceSettings(it)
                         scope.launch { snackbarHostState.showSnackbar("中继与打洞服务配置已保存") }
+                    },
+                    onOpenAccountDialog = { showAccountDialog = true },
+                    onLogoutAccount = {
+                        viewModel.logoutMemberAccount()
+                        scope.launch { snackbarHostState.showSnackbar("已退出普通成员账号") }
                     },
                     onSaveControlPrefs = { viewModel.saveControlPreferences(it) },
                     onClearTrustedHosts = {
@@ -238,15 +287,35 @@ fun HomeScreen(viewModel: MainViewModel) {
             },
         )
     }
+    if (showAccountDialog && serviceSettings.isRelayConfigured) {
+        MemberAccountDialog(
+            serviceSettings = serviceSettings,
+            onDismiss = { showAccountDialog = false },
+            onLogin = { user, pass ->
+                val res = viewModel.loginMemberAccount(user, pass)
+                res.onSuccess { info ->
+                    showAccountDialog = false
+                    scope.launch { snackbarHostState.showSnackbar("已登录普通成员：${info.displayName} (@${info.username})") }
+                }
+                res
+            },
+            onLogout = {
+                viewModel.logoutMemberAccount()
+                scope.launch { snackbarHostState.showSnackbar("已退出普通成员账号") }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ConnectTab(
+    serviceSettings: ServiceSettings,
     rendezvousStatus: RendezvousStatus,
     controlPrefs: ControlPreferences,
     recentConnections: List<RecentConnection>,
     onOpenSettings: () -> Unit,
+    onOpenAccountDialog: () -> Unit,
     onUpdateControlPrefs: (ControlPreferences) -> Unit,
     onConnectDeviceId: (String, String) -> Unit,
     onConnectDirect: (String, Int, String) -> Unit,
@@ -339,6 +408,84 @@ private fun ConnectTab(
                     contentDescription = "配置服务",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+
+        // Member Account Entry Card (ONLY rendered when Relay Service is configured)
+        if (serviceSettings.isRelayConfigured) {
+            val loggedIn = serviceSettings.hasAccountSession
+            val needAuth = !loggedIn && rendezvousStatus.accountAuthRequired
+            Card(
+                onClick = onOpenAccountDialog,
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (needAuth) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (loggedIn) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null,
+                            tint = if (loggedIn) StatusGreen else if (needAuth) StatusAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (loggedIn) {
+                                "${serviceSettings.accountDisplayName.ifBlank { serviceSettings.accountUsername }} (@${serviceSettings.accountUsername})"
+                            } else if (needAuth) {
+                                "请登录普通成员账号"
+                            } else {
+                                "中继服务成员账号"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (loggedIn) {
+                                "普通成员已登录 · 点击管理账号或退出"
+                            } else if (needAuth) {
+                                "服务端已开启强制账号登录（管理员仅限登录后台）"
+                            } else {
+                                "点击登录普通成员账号以绑定本机到成员工作台"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    AssistChip(
+                        onClick = onOpenAccountDialog,
+                        label = { Text(if (loggedIn) "管理" else "登录") },
+                    )
+                }
             }
         }
 
@@ -647,6 +794,8 @@ private fun SettingsTab(
     trustedHostsCount: Int,
     onSaveClientName: (String) -> Unit,
     onSaveService: (ServiceSettings) -> Unit,
+    onOpenAccountDialog: () -> Unit,
+    onLogoutAccount: () -> Unit,
     onSaveControlPrefs: (ControlPreferences) -> Unit,
     onClearTrustedHosts: () -> Unit,
 ) {
@@ -857,6 +1006,46 @@ private fun SettingsTab(
                     Spacer(Modifier.width(8.dp))
                     Text("保存并应用服务配置")
                 }
+
+                // Member account entry inside settings (ONLY shown when Relay Service is configured)
+                if (serviceSettings.isRelayConfigured) {
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("中继服务成员账号", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (serviceSettings.hasAccountSession) {
+                                    "已登录普通成员：${serviceSettings.accountDisplayName.ifBlank { serviceSettings.accountUsername }} (@${serviceSettings.accountUsername})"
+                                } else if (rendezvousStatus.accountAuthRequired) {
+                                    "服务端要求登录普通成员账号后才能接入"
+                                } else {
+                                    "未登录（仅支持普通成员账号登录客户端）"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        if (serviceSettings.hasAccountSession) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(onClick = onOpenAccountDialog) {
+                                    Text("管理")
+                                }
+                                TextButton(onClick = onLogoutAccount) {
+                                    Text("退出")
+                                }
+                            }
+                        } else {
+                            Button(onClick = onOpenAccountDialog) {
+                                Text("登录账号")
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1019,6 +1208,156 @@ private fun QuickPasswordDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun MemberAccountDialog(
+    serviceSettings: ServiceSettings,
+    onDismiss: () -> Unit,
+    onLogin: suspend (String, String) -> Result<com.nyandesk.android.network.AccountLoginResult>,
+    onLogout: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var switchToLogin by remember { mutableStateOf(!serviceSettings.hasAccountSession) }
+    var username by remember { mutableStateOf(serviceSettings.accountUsername) }
+    var password by remember { mutableStateOf("") }
+    var showPass by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        icon = { Icon(Icons.Rounded.AccountCircle, contentDescription = null) },
+        title = {
+            Text(
+                if (serviceSettings.hasAccountSession && !switchToLogin) {
+                    "成员账号信息"
+                } else {
+                    "登录普通成员账号"
+                },
+            )
+        },
+        text = {
+            if (serviceSettings.hasAccountSession && !switchToLogin) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = serviceSettings.accountDisplayName.ifBlank { serviceSettings.accountUsername },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "账号：@${serviceSettings.accountUsername}（普通成员）",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "中继服务：${serviceSettings.serverHost}:${serviceSettings.signalPort}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                errorText = null
+                                password = ""
+                                switchToLogin = true
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("切换账号")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onLogout()
+                                switchToLogin = true
+                                password = ""
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("退出")
+                        }
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "中继服务 ${serviceSettings.serverHost}:${serviceSettings.signalPort} · 仅支持普通成员账号登录（管理员仅限后台管理页面）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("普通成员用户名") },
+                        leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("登录密码") },
+                        leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                        trailingIcon = {
+                            IconButton(onClick = { showPass = !showPass }) {
+                                Icon(
+                                    if (showPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "切换密码可见",
+                                )
+                            }
+                        },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    errorText?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (serviceSettings.hasAccountSession && !switchToLogin) {
+                Button(onClick = onDismiss) { Text("完成") }
+            } else {
+                Button(
+                    onClick = {
+                        if (username.isBlank() || password.isEmpty()) {
+                            errorText = "请输入用户名和密码"
+                            return@Button
+                        }
+                        busy = true
+                        errorText = null
+                        scope.launch {
+                            val res = onLogin(username.trim(), password)
+                            busy = false
+                            res.onFailure { e ->
+                                errorText = e.message ?: "登录失败"
+                            }
+                        }
+                    },
+                    enabled = !busy && username.isNotBlank() && password.isNotEmpty(),
+                ) {
+                    Text(if (busy) "验证中…" else "登录")
+                }
+            }
+        },
+        dismissButton = {
+            if (!serviceSettings.hasAccountSession || switchToLogin) {
+                TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }
+            }
         },
     )
 }

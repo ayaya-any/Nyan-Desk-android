@@ -28,7 +28,16 @@ data class ServiceSettings(
     val preferP2p: Boolean = true,
     val useTls: Boolean = false,
     val certFingerprint: String = "",
-)
+    val accountToken: String = "",
+    val accountUsername: String = "",
+    val accountDisplayName: String = "",
+) {
+    val isRelayConfigured: Boolean
+        get() = enabled && serverHost.isNotBlank()
+
+    val hasAccountSession: Boolean
+        get() = accountToken.isNotBlank() && accountUsername.isNotBlank()
+}
 
 data class ControlPreferences(
     val preferredCodec: VideoCodecType = VideoCodecType.H264,
@@ -134,6 +143,9 @@ class AppPreferences(context: Context) {
         preferP2p = prefs.getBoolean("svc_prefer_p2p", true),
         useTls = prefs.getBoolean("svc_use_tls", false),
         certFingerprint = prefs.getString("svc_cert_fp", "") ?: "",
+        accountToken = prefs.getString("svc_account_token", "") ?: "",
+        accountUsername = prefs.getString("svc_account_username", "") ?: "",
+        accountDisplayName = prefs.getString("svc_account_display_name", "") ?: "",
     )
 
     fun saveServiceSettings(s: ServiceSettings) {
@@ -148,6 +160,9 @@ class AppPreferences(context: Context) {
             .putBoolean("svc_prefer_p2p", s.preferP2p)
             .putBoolean("svc_use_tls", s.useTls)
             .putString("svc_cert_fp", NyanCrypto.normalizeFingerprint(s.certFingerprint))
+            .putString("svc_account_token", s.accountToken.trim())
+            .putString("svc_account_username", s.accountUsername.trim())
+            .putString("svc_account_display_name", s.accountDisplayName.trim())
             .apply()
     }
 

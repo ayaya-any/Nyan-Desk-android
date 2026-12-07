@@ -12,6 +12,7 @@ import com.nyandesk.android.core.ProtocolConstants
 import com.nyandesk.android.core.RecentConnection
 import com.nyandesk.android.core.ServiceSettings
 import com.nyandesk.android.core.TouchControlMode
+import com.nyandesk.android.network.AccountLoginResult
 import com.nyandesk.android.network.DiscoveredLanPeer
 import com.nyandesk.android.network.LanDiscovery
 import com.nyandesk.android.network.RemoteClientSession
@@ -23,6 +24,7 @@ import com.nyandesk.android.transfer.RemoteBrowserState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 data class LastConnectParams(
     val mode: ConnectionMode,
@@ -54,12 +56,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _inSessionScreen = MutableStateFlow(false)
     val inSessionScreen: StateFlow<Boolean> = _inSessionScreen.asStateFlow()
 
+    private val _accountNotice = MutableStateFlow<String?>(null)
+    val accountNotice: StateFlow<String?> = _accountNotice.asStateFlow()
+
     private var lastConnectParams: LastConnectParams? = null
 
     val rendezvousClient = RendezvousClient(
         scope = viewModelScope,
         deviceIdProvider = { localDeviceId },
         clientNameProvider = { _clientName.value },
+        onAccountSessionInvalidated = { reason ->
+            val cleared = _serviceSettings.value.copy(
+                accountToken = "",
+                accountUsername = "",
+                accountDisplayName = "",
+            )
+            prefs.saveServiceSettings(cleared)
+            _serviceSettings.value = cleared
+            _accountNotice.value = reason
+        },
     )
     val rendezvousStatus: StateFlow<RendezvousStatus> = rendezvousClient.status
 
@@ -97,10 +112,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _clientName.value = clean
     }
 
+    fun clearAccountNotice() {
+        _accountNotice.value = null
+    }
+
     fun saveServiceSettings(updated: ServiceSettings) {
-        prefs.saveServiceSettings(updated)
-        _serviceSettings.value = updated
-        rendezvousClient.configureAndStart(updated)
+        val prev = _serviceSettings.value
+        val endpointChanged =
+            prev.serverHost.trim() != updated.serverHost.trim() || prev.signalPort != updated.signalPort
+        val merged = if (endpointChanged) {
+            updated.copy(accountToken = "", accountUsername = "", accountDisplayName = "")
+        } else {
+            updated.copy(
+                accountToken = updated.accountToken.ifBlank { prev.accountToken },
+                accountUsername = updated.accountUsername.ifBlank { prev.accountUsername },
+                accountDisplayName = updated.accountDisplayName.ifBlank { prev.accountDisplayName },
+            )
+        }
+        prefs.saveServiceSettings(merged)
+        _serviceSettings.value = merged
+        rendezvousClient.configureAndStart(merged)
+    }
+
+    suspend fun loginMemberAccount(username: String, password: String): Result<AccountLoginResult> {
+        val result = rendezvousClient.loginAccount(username, password)
+        result.onSuccess { res ->
+            val updated = _serviceSettings.value.copy(
+                accountToken = res.sessionToken,
+                accountUsername = res.username,
+                accountDisplayName = res.displayName,
+            )
+            prefs.saveServiceSettings(updated)
+            _serviceSettings.value = updated
+        }
+        return result
+    }
+
+    fun logoutMemberAccount() {
+        viewModelScope.launch {
+            rendezvousClient.logoutAccount()
+            val cleared = _serviceSettings.value.copy(
+                accountToken = "",
+                accountUsername = "",
+                accountDisplayName = "",
+            )
+            prefs.saveServiceSettings(cleared)
+            _serviceSettings.value = cleared
+        }
     }
 
     fun saveControlPreferences(updated: ControlPreferences) {

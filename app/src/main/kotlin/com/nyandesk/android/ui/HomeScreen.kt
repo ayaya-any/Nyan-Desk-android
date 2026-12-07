@@ -169,7 +169,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                                 contentDescription = if (serviceSettings.hasAccountSession) {
                                     "成员账号 ${serviceSettings.accountUsername}"
                                 } else {
-                                    "登录普通成员账号"
+                                    "登录"
                                 },
                                 tint = if (serviceSettings.hasAccountSession) StatusGreen else StatusAmber,
                             )
@@ -1185,7 +1185,7 @@ private fun SettingsTab(
                             }
                         } else {
                             Button(onClick = onOpenAccountDialog) {
-                                Text("登录账号")
+                                Text("登录")
                             }
                         }
                     }

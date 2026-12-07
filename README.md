@@ -28,3 +28,19 @@
 # 构建 Debug APK（输出路径：app/build/outputs/apk/debug/app-debug.apk）
 .\gradlew.bat assembleDebug
 ```
+
+## 自动发布（GitHub Actions）
+
+项目已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送 `v*` 标签（如 `v0.1.0`）时会自动运行单元测试并构建 Android Release 包发布至 GitHub Releases（附带 `SHA256SUMS.txt`）：
+
+- 配置以下 4 个 GitHub Repository Secrets 后自动启用正式签名并同时产出 `release.apk` 与 `release.aab`：
+  - `ANDROID_KEYSTORE_BASE64`（Keystore 文件 Base64 编码）
+  - `ANDROID_KEYSTORE_PASSWORD`
+  - `ANDROID_KEY_ALIAS`
+  - `ANDROID_KEY_PASSWORD`
+- 未配置 Secrets 时，会自动回退产出可直接安装体验的 `release-debugsigned.apk`。
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```

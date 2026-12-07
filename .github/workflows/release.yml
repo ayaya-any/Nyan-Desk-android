@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_override:
+        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.1.0）'
+        required: false
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Android Release (APK / AAB)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag_override }}"
+            TAG="${TAG:-v0.1.0}"
+          fi
+          VERSION_NAME="${TAG#v}"
+          BASE_VER="${VERSION_NAME%%-*}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE_VER}"
+          MAJOR="${MAJOR:-0}"
+          MINOR="${MINOR:-1}"
+          PATCH="${PATCH:-0}"
+          if [[ "${MAJOR}" =~ ^[0-9]+$ && "${MINOR}" =~ ^[0-9]+$ && "${PATCH}" =~ ^[0-9]+$ ]]; then
+            VERSION_CODE=$(( 10#${MAJOR} * 10000 + 10#${MINOR} * 100 + 10#${PATCH} ))
+            if (( VERSION_CODE < 1 )); then
+              VERSION_CODE=1
+            fi
+          else
+            VERSION_CODE=1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved tag=${TAG}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Run JVM unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Prepare Android signing configuration
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/nyan-release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+            echo "keystore_path=${KEYSTORE_FILE}" >> "${GITHUB_OUTPUT}"
+            echo "Detected release keystore secrets -> using formal release signing."
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "No release keystore secrets configured -> falling back to debug-signed installable release APK."
+          fi
+
+      - name: Build formal signed Release APK & AAB
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          NYAN_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          NYAN_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          NYAN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NYAN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease bundleRelease --no-daemon \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.meta.outputs.version_code }}"
+
+      - name: Build fallback debug-signed Release APK
+        if: steps.signing.outputs.signed != 'true'
+        env:
+          NYAN_RELEASE_FALLBACK_DEBUG_SIGN: 'true'
+        run: |
+          ./gradlew assembleRelease --no-daemon \
+            -PappVersionName="${{ steps.meta.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.meta.outputs.version_code }}"
+
+      - name: Package release assets & SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p release-assets
+
+          APK_SRC="$(find app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -n 1)"
+          if [[ -z "${APK_SRC}" || ! -f "${APK_SRC}" ]]; then
+            echo "::error::Release APK was not found under app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            cp "${APK_SRC}" "release-assets/Nyan-Desk-android-${TAG}-release.apk"
+            AAB_SRC="$(find app/build/outputs/bundle/release -maxdepth 2 -name '*.aab' | head -n 1)"
+            if [[ -n "${AAB_SRC}" && -f "${AAB_SRC}" ]]; then
+              cp "${AAB_SRC}" "release-assets/Nyan-Desk-android-${TAG}-release.aab"
+            fi
+          else
+            cp "${APK_SRC}" "release-assets/Nyan-Desk-android-${TAG}-release-debugsigned.apk"
+          fi
+
+          (cd release-assets && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Clean temporary keystore
+        if: always() && steps.signing.outputs.keystore_path != ''
+        shell: bash
+        run: rm -f "${{ steps.signing.outputs.keystore_path }}"
+
+      - name: Upload packaged release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nyan-Desk-android-${{ steps.meta.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Nyan-Desk Android ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          generate_release_notes: true
+          body: |
+            ## Nyan-Desk Android ${{ steps.meta.outputs.tag }}
+
+            Kotlin + Jetpack Compose + Material Design 3 远程控制端发布包（Android 8.0+ / API 26+）。
+
+            ### 产物说明
+            - 若仓库已配置正式签名 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`），发布正式签名 `release.apk` 与 `release.aab`。
+            - 若未配置上述 Secrets，自动回退产出可直接安装体验的 `release-debugsigned.apk`。
+            - `SHA256SUMS.txt`：发布包 SHA-256 校验值。
+          files: |
+            release-assets/*

@@ -115,6 +115,8 @@ class RemoteClientSession(
     private var pendingKeys: SessionKeys? = null
     private var targetHostHint: String = ""
     private var password: String = ""
+    @Volatile
+    private var sameAccountAuthToken: String = ""
     private var config: SessionConfigMsg = SessionConfigMsg()
 
     private val manualDisconnect = AtomicBoolean(false)
@@ -166,6 +168,7 @@ class RemoteClientSession(
         manualDisconnect.set(false)
         this.targetHostHint = host.trim()
         this.password = password
+        this.sameAccountAuthToken = ""
         this.config = initialConfig
         _uiState.value = SessionUiState(
             phase = SessionPhase.Connecting,
@@ -197,6 +200,7 @@ class RemoteClientSession(
         manualDisconnect.set(false)
         this.targetHostHint = targetDeviceId.trim()
         this.password = password
+        this.sameAccountAuthToken = ""
         this.config = initialConfig
         _uiState.value = SessionUiState(
             phase = SessionPhase.Connecting,
@@ -207,7 +211,7 @@ class RemoteClientSession(
 
         connectJob = scope.launch {
             try {
-                val transport = rendezvous.connectToDevice(
+                val outcome = rendezvous.connectToDevice(
                     targetDeviceId = targetDeviceId,
                     preferP2p = preferP2p,
                     onStatus = { status ->
@@ -216,7 +220,8 @@ class RemoteClientSession(
                         }
                     },
                 )
-                attachAndStart(transport)
+                sameAccountAuthToken = outcome.sameAccountAuthToken
+                attachAndStart(outcome.transport)
             } catch (e: Exception) {
                 if (!manualDisconnect.get()) {
                     failSession(e.message ?: "通过中继服务连接失败")
@@ -250,6 +255,7 @@ class RemoteClientSession(
         _fileBrowserState.value = RemoteBrowserState()
 
         authenticated = false
+        sameAccountAuthToken = ""
         ecdh = null
         pendingKeys = null
         audioEngine.stop()
@@ -581,14 +587,29 @@ class RemoteClientSession(
         val keys = NyanCrypto.deriveSessionKeys(sharedSecret, srv.serverNonce, clientNonce)
         pendingKeys = keys
 
-        // PBKDF2-HMAC-SHA256 (10,000 iterations) password proofs matching Windows CNG
-        val tempDigest = NyanCrypto.hashTempPassword(password, srv.deviceId)
-        val tempProof = NyanCrypto.computeAuthProof(keys.authKey, tempDigest, srv.serverNonce, clientNonce)
-        val unattProof = if (srv.hasUnattendedPassword && srv.unattendedSalt.isNotEmpty()) {
-            val unattDigest = NyanCrypto.hashPassword(password, srv.unattendedSalt)
-            NyanCrypto.computeAuthProof(keys.authKey, unattDigest, srv.serverNonce, clientNonce)
+        val sameAcctTok = sameAccountAuthToken
+        val sameAccountProof = if (sameAcctTok.isNotEmpty()) {
+            val tokDigest = NyanCrypto.hashSameAccountToken(sameAcctTok)
+            NyanCrypto.computeAuthProof(keys.authKey, tokDigest, srv.serverNonce, clientNonce)
         } else {
             ByteArray(0)
+        }
+
+        // PBKDF2-HMAC-SHA256 (10,000 iterations) password proofs when password is provided or non-same-account
+        val tempProof: ByteArray
+        val unattProof: ByteArray
+        if (password.isNotEmpty() || sameAcctTok.isEmpty()) {
+            val tempDigest = NyanCrypto.hashTempPassword(password, srv.deviceId)
+            tempProof = NyanCrypto.computeAuthProof(keys.authKey, tempDigest, srv.serverNonce, clientNonce)
+            unattProof = if (srv.hasUnattendedPassword && srv.unattendedSalt.isNotEmpty()) {
+                val unattDigest = NyanCrypto.hashPassword(password, srv.unattendedSalt)
+                NyanCrypto.computeAuthProof(keys.authKey, unattDigest, srv.serverNonce, clientNonce)
+            } else {
+                ByteArray(0)
+            }
+        } else {
+            tempProof = ByteArray(0)
+            unattProof = ByteArray(0)
         }
 
         val cli = ClientHelloMsg(
@@ -599,13 +620,18 @@ class RemoteClientSession(
             clientNonce = clientNonce,
             tempPasswordProof = tempProof,
             unattendedProof = unattProof,
+            sameAccountProof = sameAccountProof,
         )
 
         _uiState.value = _uiState.value.copy(
             remoteHostName = srv.hostName,
             remoteDeviceId = srv.deviceId,
             hostIdentityFingerprint = fp,
-            statusText = "主机身份已验证 (TOFU)，正在校验访问密码...",
+            statusText = if (sameAcctTok.isNotEmpty()) {
+                "主机身份已验证 (TOFU)，正在完成同账号免密直连..."
+            } else {
+                "主机身份已验证 (TOFU)，正在校验访问密码..."
+            },
         )
         connection?.sendMessage(MsgType.ClientHello, ProtocolCodec.serializeClientHello(cli))
     }

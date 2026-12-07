@@ -37,6 +37,7 @@ object NyanCrypto {
     private val rng = SecureRandom()
     private val SESSION_KEYS_INFO = "NyanDesk-v1-SessionKeys".toByteArray(StandardCharsets.US_ASCII)
     private val TEMP_PW_PREFIX = "NyanDesk-TempPw-v2:".toByteArray(StandardCharsets.US_ASCII)
+    private val SAME_ACCOUNT_PREFIX = "NyanDesk-SameAccount-v2:".toByteArray(StandardCharsets.US_ASCII)
     private val IDENTITY_CHALLENGE_PREFIX = "NyanDesk-Identity-v2:".toByteArray(StandardCharsets.US_ASCII)
 
     private val p256Params: ECParameterSpec by lazy {
@@ -133,6 +134,14 @@ object NyanCrypto {
         System.arraycopy(TEMP_PW_PREFIX, 0, salt, 0, TEMP_PW_PREFIX.size)
         System.arraycopy(devBytes, 0, salt, TEMP_PW_PREFIX.size, devBytes.size)
         return pbkdf2HmacSha256(password.toByteArray(StandardCharsets.UTF_8), salt, PASSWORD_KDF_ITERATIONS, 32)
+    }
+
+    fun hashSameAccountToken(accountAuthToken: String): ByteArray {
+        val tokBytes = accountAuthToken.toByteArray(StandardCharsets.UTF_8)
+        val input = ByteArray(SAME_ACCOUNT_PREFIX.size + tokBytes.size)
+        System.arraycopy(SAME_ACCOUNT_PREFIX, 0, input, 0, SAME_ACCOUNT_PREFIX.size)
+        System.arraycopy(tokBytes, 0, input, SAME_ACCOUNT_PREFIX.size, tokBytes.size)
+        return sha256(input)
     }
 
     fun formatSha256Fingerprint(rawBytes: ByteArray): String {

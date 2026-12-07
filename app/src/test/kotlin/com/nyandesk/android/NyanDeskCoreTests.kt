@@ -560,4 +560,201 @@ class NyanDeskCoreTests {
         assertTrue(signedIn.isRelayConfigured)
         assertTrue(signedIn.hasAccountSession)
     }
+
+    @Test
+    fun testClientHelloSameAccountProofWireCompatAndTokenHash() {
+        val legacyHello = ClientHelloMsg(
+            clientName = "LegacyPhone",
+            deviceId = "123456789",
+            clientEcdhPubKey = ByteArray(64) { 0x11 },
+            clientNonce = ByteArray(32) { 0x22 },
+            tempPasswordProof = ByteArray(32) { 0x33 },
+        )
+        val legacyBytes = ProtocolCodec.serializeClientHello(legacyHello)
+        val decodedLegacy = ProtocolCodec.deserializeClientHello(legacyBytes)
+        assertEquals(0, decodedLegacy.sameAccountProof.size)
+        assertArrayEquals(legacyHello.tempPasswordProof, decodedLegacy.tempPasswordProof)
+
+        val token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val digest = NyanCrypto.hashSameAccountToken(token)
+        assertEquals(32, digest.size)
+        val authKey = ByteArray(32) { 0x44 }
+        val serverNonce = ByteArray(32) { 0x55 }
+        val clientNonce = ByteArray(32) { 0x66 }
+        val proof = NyanCrypto.computeAuthProof(authKey, digest, serverNonce, clientNonce)
+
+        val sameAcctHello = legacyHello.copy(
+            tempPasswordProof = ByteArray(0),
+            sameAccountProof = proof,
+        )
+        val sameAcctBytes = ProtocolCodec.serializeClientHello(sameAcctHello)
+        val decodedSameAcct = ProtocolCodec.deserializeClientHello(sameAcctBytes)
+        assertEquals(0, decodedSameAcct.tempPasswordProof.size)
+        assertArrayEquals(proof, decodedSameAcct.sameAccountProof)
+    }
+
+    @Test
+    fun testSecureConnectionLoopbackSameAccountZeroAuthExchange() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val acceptDeferred = async(Dispatchers.IO) { serverSocket.accept() }
+        val clientRaw = Socket("127.0.0.1", serverSocket.localPort)
+        val serverRaw = acceptDeferred.await()
+        serverSocket.close()
+
+        val serverConn = SecureConnection(TcpByteTransport(serverRaw, TransportKind.RelayTcp))
+        val clientConn = SecureConnection(TcpByteTransport(clientRaw, TransportKind.RelayTcp))
+
+        val sharedAccountAuthToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        val hostDeviceId = "901111111"
+
+        try {
+            val serverIdentity = EcdsaP256IdentityKeyPair()
+            val serverEcdh = EcdhP256KeyPair()
+            val serverNonce = NyanCrypto.randomBytes(32)
+            val gotEncryptedMouse = CompletableDeferred<MouseEventMsg>()
+
+            serverConn.start(
+                scope = ioScope,
+                onMessage = { type, payload ->
+                    when (type) {
+                        MsgType.ClientHello -> {
+                            val cli = ProtocolCodec.deserializeClientHello(payload)
+                            // Password proofs MUST be empty for passwordless same-account handshake
+                            assertEquals(0, cli.tempPasswordProof.size)
+                            assertEquals(0, cli.unattendedProof.size)
+                            assertEquals(32, cli.sameAccountProof.size)
+
+                            val shared = serverEcdh.deriveSharedSecret(cli.clientEcdhPubKey)
+                            val keys = NyanCrypto.deriveSessionKeys(shared, serverNonce, cli.clientNonce)
+                            val expectedDigest = NyanCrypto.hashSameAccountToken(sharedAccountAuthToken)
+                            val expectedProof = NyanCrypto.computeAuthProof(
+                                keys.authKey,
+                                expectedDigest,
+                                serverNonce,
+                                cli.clientNonce,
+                            )
+                            assertTrue(
+                                "Valid same-account proof must authenticate without password",
+                                NyanCrypto.constantTimeEqual(expectedProof, cli.sameAccountProof),
+                            )
+
+                            // Wrong token MUST NOT match
+                            val forgedDigest = NyanCrypto.hashSameAccountToken("0000000000000000000000000000000000000000000000000000000000000000")
+                            val forgedProof = NyanCrypto.computeAuthProof(
+                                keys.authKey,
+                                forgedDigest,
+                                serverNonce,
+                                cli.clientNonce,
+                            )
+                            assertFalse(NyanCrypto.constantTimeEqual(forgedProof, cli.sameAccountProof))
+
+                            serverConn.sendMessage(
+                                MsgType.AuthResult,
+                                ProtocolCodec.serializeAuthResult(AuthResultMsg(accepted = true)),
+                            )
+                            serverConn.enableEncryption(keys.s2cKey, keys.s2cSalt, keys.c2sKey, keys.c2sSalt)
+                        }
+
+                        MsgType.MouseEvent -> {
+                            gotEncryptedMouse.complete(ProtocolCodec.deserializeMouseEvent(payload))
+                        }
+
+                        else -> Unit
+                    }
+                },
+                onDisconnected = {},
+                onError = {},
+            )
+
+            var clientPendingKeys: com.nyandesk.android.core.SessionKeys? = null
+            clientConn.start(
+                scope = ioScope,
+                onMessage = { type, payload ->
+                    when (type) {
+                        MsgType.ServerHello -> {
+                            val srv = ProtocolCodec.deserializeServerHello(payload)
+                            val challenge = NyanCrypto.buildIdentityChallengeHash(
+                                srv.serverEcdhPubKey,
+                                srv.serverNonce,
+                                srv.deviceId,
+                            )
+                            assertTrue(
+                                NyanCrypto.verifyEcdsaP256Signature(
+                                    srv.identityPubKey,
+                                    challenge,
+                                    srv.identitySignature,
+                                ),
+                            )
+
+                            val cliEcdh = EcdhP256KeyPair()
+                            val cliNonce = NyanCrypto.randomBytes(32)
+                            val shared = cliEcdh.deriveSharedSecret(srv.serverEcdhPubKey)
+                            val keys = NyanCrypto.deriveSessionKeys(shared, srv.serverNonce, cliNonce)
+                            clientPendingKeys = keys
+
+                            val tokDigest = NyanCrypto.hashSameAccountToken(sharedAccountAuthToken)
+                            val proof = NyanCrypto.computeAuthProof(
+                                keys.authKey,
+                                tokDigest,
+                                srv.serverNonce,
+                                cliNonce,
+                            )
+                            clientConn.sendMessage(
+                                MsgType.ClientHello,
+                                ProtocolCodec.serializeClientHello(
+                                    ClientHelloMsg(
+                                        clientName = "AndroidSameAcct",
+                                        deviceId = "901222222",
+                                        clientEcdhPubKey = cliEcdh.publicKeyRaw64,
+                                        clientNonce = cliNonce,
+                                        sameAccountProof = proof,
+                                    ),
+                                ),
+                            )
+                        }
+
+                        MsgType.AuthResult -> {
+                            val res = ProtocolCodec.deserializeAuthResult(payload)
+                            assertTrue(res.accepted)
+                            val k = clientPendingKeys!!
+                            clientConn.enableEncryption(k.c2sKey, k.c2sSalt, k.s2cKey, k.s2cSalt)
+                            clientConn.sendMessage(
+                                MsgType.MouseEvent,
+                                ProtocolCodec.serializeMouseEvent(MouseEventMsg(MouseAction.RightDown, 0.25, 0.75, 0)),
+                            )
+                        }
+
+                        else -> Unit
+                    }
+                },
+                onDisconnected = {},
+                onError = {},
+            )
+
+            val challenge = NyanCrypto.buildIdentityChallengeHash(serverEcdh.publicKeyRaw64, serverNonce, hostDeviceId)
+            serverConn.sendMessage(
+                MsgType.ServerHello,
+                ProtocolCodec.serializeServerHello(
+                    ServerHelloMsg(
+                        hostName = "Office-Win11",
+                        deviceId = hostDeviceId,
+                        serverEcdhPubKey = serverEcdh.publicKeyRaw64,
+                        serverNonce = serverNonce,
+                        identityPubKey = serverIdentity.publicKeyRaw64,
+                        identitySignature = serverIdentity.signHash(challenge),
+                    ),
+                ),
+            )
+
+            val mouse = withTimeout(5000L) { gotEncryptedMouse.await() }
+            assertEquals(MouseAction.RightDown, mouse.action)
+            assertEquals(0.25, mouse.normX, 0.0001)
+            assertEquals(0.75, mouse.normY, 0.0001)
+        } finally {
+            clientConn.close()
+            serverConn.close()
+            ioScope.cancel()
+        }
+    }
 }

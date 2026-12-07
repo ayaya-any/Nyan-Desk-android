@@ -155,6 +155,10 @@ enum class NatType(val wire: String, val label: String) {
     Unknown("unknown", "NAT 探测中"),
     OpenOrCone("open_or_cone", "Cone NAT (支持打洞)"),
     Symmetric("symmetric", "Symmetric NAT (中继)");
+
+    companion object {
+        fun fromWire(value: String): NatType = entries.firstOrNull { it.wire == value } ?: Unknown
+    }
 }
 
 data class MonitorInfo(
@@ -195,6 +199,7 @@ data class ClientHelloMsg(
     val clientNonce: ByteArray = ByteArray(0),
     val tempPasswordProof: ByteArray = ByteArray(0),
     val unattendedProof: ByteArray = ByteArray(0),
+    val sameAccountProof: ByteArray = ByteArray(0),
 )
 
 data class AuthResultMsg(
@@ -354,26 +359,40 @@ object ProtocolCodec {
         )
     }
 
-    fun serializeClientHello(msg: ClientHelloMsg): ByteArray = WireWriter(256)
-        .writeU32(msg.protocolVersion)
-        .writeString(msg.clientName)
-        .writeString(msg.deviceId)
-        .writeBytes(msg.clientEcdhPubKey)
-        .writeBytes(msg.clientNonce)
-        .writeBytes(msg.tempPasswordProof)
-        .writeBytes(msg.unattendedProof)
-        .toByteArray()
+    fun serializeClientHello(msg: ClientHelloMsg): ByteArray {
+        val w = WireWriter(296)
+            .writeU32(msg.protocolVersion)
+            .writeString(msg.clientName)
+            .writeString(msg.deviceId)
+            .writeBytes(msg.clientEcdhPubKey)
+            .writeBytes(msg.clientNonce)
+            .writeBytes(msg.tempPasswordProof)
+            .writeBytes(msg.unattendedProof)
+        if (msg.sameAccountProof.isNotEmpty()) {
+            w.writeBytes(msg.sameAccountProof)
+        }
+        return w.toByteArray()
+    }
 
     fun deserializeClientHello(data: ByteArray): ClientHelloMsg {
         val r = WireReader(data)
+        val protocolVersion = r.readU32()
+        val clientName = r.readString()
+        val deviceId = r.readString()
+        val clientEcdhPubKey = r.readBytes(128)
+        val clientNonce = r.readBytes(128)
+        val tempPasswordProof = r.readBytes(128)
+        val unattendedProof = r.readBytes(128)
+        val sameAccountProof = if (r.remaining >= 4) r.readBytes(128) else ByteArray(0)
         return ClientHelloMsg(
-            protocolVersion = r.readU32(),
-            clientName = r.readString(),
-            deviceId = r.readString(),
-            clientEcdhPubKey = r.readBytes(128),
-            clientNonce = r.readBytes(128),
-            tempPasswordProof = r.readBytes(128),
-            unattendedProof = r.readBytes(128),
+            protocolVersion = protocolVersion,
+            clientName = clientName,
+            deviceId = deviceId,
+            clientEcdhPubKey = clientEcdhPubKey,
+            clientNonce = clientNonce,
+            tempPasswordProof = tempPasswordProof,
+            unattendedProof = unattendedProof,
+            sameAccountProof = sameAccountProof,
         )
     }
 

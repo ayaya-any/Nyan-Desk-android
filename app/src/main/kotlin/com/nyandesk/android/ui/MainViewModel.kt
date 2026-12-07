@@ -13,6 +13,7 @@ import com.nyandesk.android.core.RecentConnection
 import com.nyandesk.android.core.ServiceSettings
 import com.nyandesk.android.core.TouchControlMode
 import com.nyandesk.android.network.AccountLoginResult
+import com.nyandesk.android.network.AccountPeerInfo
 import com.nyandesk.android.network.DiscoveredLanPeer
 import com.nyandesk.android.network.LanDiscovery
 import com.nyandesk.android.network.RemoteClientSession
@@ -77,6 +78,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
     )
     val rendezvousStatus: StateFlow<RendezvousStatus> = rendezvousClient.status
+    val accountPeers: StateFlow<List<AccountPeerInfo>> = rendezvousClient.accountPeers
 
     val lanDiscovery = LanDiscovery(
         scope = viewModelScope,
@@ -115,6 +117,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearAccountNotice() {
         _accountNotice.value = null
     }
+
+    fun refreshAccountPeers() {
+        rendezvousClient.requestAccountPeers()
+    }
+
+    fun isSameAccountPeer(deviceId: String): Boolean = rendezvousClient.isSameAccountPeer(deviceId)
 
     fun saveServiceSettings(updated: ServiceSettings) {
         val prev = _serviceSettings.value

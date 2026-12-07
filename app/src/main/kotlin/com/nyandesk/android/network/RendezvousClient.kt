@@ -41,6 +41,21 @@ data class AccountLoginResult(
     val displayName: String,
 )
 
+data class AccountPeerInfo(
+    val deviceId: String,
+    val hostName: String,
+    val hostEnabled: Boolean,
+    val natType: NatType,
+    val observedIp: String,
+    val tcpListenPort: Int,
+    val connectedAtMs: Long,
+)
+
+data class RendezvousConnectOutcome(
+    val transport: ByteTransport,
+    val sameAccountAuthToken: String = "",
+)
+
 data class RendezvousStatus(
     val enabled: Boolean = false,
     val registered: Boolean = false,
@@ -70,6 +85,9 @@ class RendezvousClient(
 ) {
     private val _status = MutableStateFlow(RendezvousStatus())
     val status: StateFlow<RendezvousStatus> = _status.asStateFlow()
+
+    private val _accountPeers = MutableStateFlow<List<AccountPeerInfo>>(emptyList())
+    val accountPeers: StateFlow<List<AccountPeerInfo>> = _accountPeers.asStateFlow()
 
     @Volatile
     private var settings = ServiceSettings()
@@ -117,9 +135,10 @@ class RendezvousClient(
     private data class PendingConnectAttempt(
         val targetDeviceId: String,
         val onStatus: (String) -> Unit,
-        val result: CompletableDeferred<Result<ByteTransport>> = CompletableDeferred(),
+        val result: CompletableDeferred<Result<RendezvousConnectOutcome>> = CompletableDeferred(),
         @Volatile var activePunchToken: String = "",
         @Volatile var activePunchChannel: ReliableUdpChannel? = null,
+        @Volatile var sameAccountAuthToken: String = "",
     )
 
     private val attemptLock = Any()
@@ -205,12 +224,46 @@ class RendezvousClient(
         peerTlsFingerprint = ""
         resolvedServerAddr = null
 
+        _accountPeers.value = emptyList()
         _status.value = RendezvousStatus(
             enabled = settings.enabled,
             registered = false,
             tlsEnabled = settings.useTls,
             statusText = "未连接中继服务",
         )
+    }
+
+    fun isSameAccountPeer(deviceId: String): Boolean {
+        val norm = deviceId.filter { it.isLetterOrDigit() }
+        if (norm.isEmpty()) return false
+        return _accountPeers.value.any { it.deviceId == norm }
+    }
+
+    fun requestAccountPeers() {
+        if (!_status.value.registered) return
+        scope.launch(Dispatchers.IO) {
+            sendSignalJson(JSONObject().put("type", "list_account_peers"))
+        }
+    }
+
+    private fun parseAccountPeers(arr: JSONArray?): List<AccountPeerInfo> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<AccountPeerInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val devId = item.optString("device_id", "")
+            if (devId.isBlank()) continue
+            list += AccountPeerInfo(
+                deviceId = devId,
+                hostName = item.optString("host_name", devId),
+                hostEnabled = item.optBoolean("host_enabled", false),
+                natType = NatType.fromWire(item.optString("nat_type", "unknown")),
+                observedIp = item.optString("observed_ip", ""),
+                tcpListenPort = item.optInt("tcp_listen_port", 0),
+                connectedAtMs = item.optLong("connected_at_ms", 0L),
+            )
+        }
+        return list
     }
 
     suspend fun loginAccount(username: String, password: String): Result<AccountLoginResult> {
@@ -334,7 +387,7 @@ class RendezvousClient(
         targetDeviceId: String,
         preferP2p: Boolean,
         onStatus: (String) -> Unit,
-    ): ByteTransport {
+    ): RendezvousConnectOutcome {
         val normTarget = targetDeviceId.filter { it.isDigit() }
         require(normTarget.length == 9) { "请输入正确的 9 位设备码" }
         check(_status.value.registered) { "中继/打洞服务尚未在线，请先在「设置」中配置并启用 Nyan-Desk-Service" }
@@ -476,6 +529,7 @@ class RendezvousClient(
             } finally {
                 heartbeatJob?.cancel()
                 heartbeatJob = null
+                _accountPeers.value = emptyList()
                 runCatching { signalSocket?.close() }
                 signalSocket = null
                 signalOut = null
@@ -569,6 +623,7 @@ class RendezvousClient(
 
                     val accUser = obj.optString("account_username", "")
                     val accDisplay = obj.optString("account_display_name", accUser)
+                    _accountPeers.value = parseAccountPeers(obj.optJSONArray("account_peers"))
                     probeStun()
                     val tlsTag = if (settings.useTls) " (TLS)" else ""
                     val userTag = if (accUser.isNotBlank()) " · @$accUser" else ""
@@ -605,6 +660,7 @@ class RendezvousClient(
                             accountUsername = "",
                             accountDisplayName = "",
                         )
+                        _accountPeers.value = emptyList()
                         runCatching { signalSocket?.close() }
                         onAccountSessionInvalidated(err)
                     }
@@ -617,6 +673,10 @@ class RendezvousClient(
                         accountDisplayName = if (accountInvalid) "" else _status.value.accountDisplayName,
                     )
                 }
+            }
+
+            "account_peers_updated" -> {
+                _accountPeers.value = parseAccountPeers(obj.optJSONArray("peers"))
             }
 
             "connect_error" -> {
@@ -635,6 +695,8 @@ class RendezvousClient(
                 val token = obj.optString("session_token")
                 val peerPub = obj.optString("peer_public_udp_addr", "")
                 val timeoutMs = obj.optInt("punch_timeout_ms", 2800)
+                val sameAccount = obj.optBoolean("same_account", false)
+                val authTok = if (sameAccount) obj.optString("account_auth_token", "") else ""
                 obj.optInt("relay_port", 0).takeIf { it > 0 }?.let { effectiveRelayPort = it }
                 val localArr = obj.optJSONArray("peer_local_udp_addrs")
                 val allAddrs = buildList {
@@ -647,7 +709,14 @@ class RendezvousClient(
                 }
                 val attempt = currentAttempt ?: return
                 attempt.activePunchToken = token
-                attempt.onStatus("正在尝试 IPv6/IPv4 P2P UDP NAT 打洞直连...")
+                attempt.sameAccountAuthToken = authTok
+                attempt.onStatus(
+                    if (sameAccount) {
+                        "同账号免密直连：正在尝试 IPv6/IPv4 P2P UDP 打洞..."
+                    } else {
+                        "正在尝试 IPv6/IPv4 P2P UDP NAT 打洞直连..."
+                    },
+                )
 
                 scope.launch(Dispatchers.IO) {
                     val sock = takeWarmUdpSocket()
@@ -667,7 +736,9 @@ class RendezvousClient(
                         synchronized(attemptLock) {
                             if (currentAttempt === attempt) currentAttempt = null
                         }
-                        attempt.result.complete(Result.success(channel))
+                        attempt.result.complete(
+                            Result.success(RendezvousConnectOutcome(channel, attempt.sameAccountAuthToken)),
+                        )
                     } else {
                         attempt.activePunchChannel = null
                         if (!attempt.result.isCompleted) {
@@ -689,11 +760,22 @@ class RendezvousClient(
                 val token = obj.optString("session_token")
                 val relayPort = obj.optInt("relay_port", effectiveRelayPort)
                 val reason = obj.optString("reason", "relay")
+                val sameAccount = obj.optBoolean("same_account", false)
+                val authTok = if (sameAccount) obj.optString("account_auth_token", "") else ""
                 val attempt = currentAttempt ?: return
 
+                if (authTok.isNotEmpty()) {
+                    attempt.sameAccountAuthToken = authTok
+                }
                 attempt.activePunchChannel?.close()
                 attempt.activePunchChannel = null
-                attempt.onStatus("正在建立加密中继转发通道 ($reason)...")
+                attempt.onStatus(
+                    if (sameAccount) {
+                        "同账号免密直连：正在建立加密中继转发通道 ($reason)..."
+                    } else {
+                        "正在建立加密中继转发通道 ($reason)..."
+                    },
+                )
 
                 scope.launch(Dispatchers.IO) {
                     try {
@@ -713,7 +795,14 @@ class RendezvousClient(
                             synchronized(attemptLock) {
                                 if (currentAttempt === attempt) currentAttempt = null
                             }
-                            attempt.result.complete(Result.success(TcpByteTransport(sock, TransportKind.RelayTcp)))
+                            attempt.result.complete(
+                                Result.success(
+                                    RendezvousConnectOutcome(
+                                        transport = TcpByteTransport(sock, TransportKind.RelayTcp),
+                                        sameAccountAuthToken = attempt.sameAccountAuthToken,
+                                    ),
+                                ),
+                            )
                         } else {
                             runCatching { sock.close() }
                             synchronized(attemptLock) {

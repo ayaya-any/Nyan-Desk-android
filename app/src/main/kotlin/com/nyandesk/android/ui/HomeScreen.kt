@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TouchApp
@@ -103,6 +104,7 @@ import com.nyandesk.android.core.TouchControlMode
 import com.nyandesk.android.core.VideoCodecType
 import com.nyandesk.android.core.formatDeviceIdDisplay
 import com.nyandesk.android.media.OpusAudioDecoder
+import com.nyandesk.android.network.AccountPeerInfo
 import com.nyandesk.android.network.DiscoveredLanPeer
 import com.nyandesk.android.network.RendezvousStatus
 import com.nyandesk.android.ui.theme.StatusAmber
@@ -117,6 +119,7 @@ fun HomeScreen(viewModel: MainViewModel) {
     val scope = rememberCoroutineScope()
 
     val rendezvousStatus by viewModel.rendezvousStatus.collectAsState()
+    val accountPeers by viewModel.accountPeers.collectAsState()
     val serviceSettings by viewModel.serviceSettings.collectAsState()
     val controlPrefs by viewModel.controlPrefs.collectAsState()
     val recentConnections by viewModel.recentConnections.collectAsState()
@@ -208,14 +211,30 @@ fun HomeScreen(viewModel: MainViewModel) {
                 0 -> ConnectTab(
                     serviceSettings = serviceSettings,
                     rendezvousStatus = rendezvousStatus,
+                    accountPeers = accountPeers,
                     controlPrefs = controlPrefs,
                     recentConnections = recentConnections,
                     onOpenSettings = { selectedTab = 2 },
                     onOpenAccountDialog = { showAccountDialog = true },
+                    onRefreshAccountPeers = {
+                        viewModel.refreshAccountPeers()
+                        scope.launch { snackbarHostState.showSnackbar("已刷新当前账号下的在线设备") }
+                    },
+                    onConnectSameAccountPeer = { peer ->
+                        viewModel.connectByDeviceId(peer.deviceId, "", peer.hostName)
+                    },
                     onUpdateControlPrefs = { viewModel.saveControlPreferences(it) },
                     onConnectDeviceId = { id, pw -> viewModel.connectByDeviceId(id, pw) },
                     onConnectDirect = { host, port, pw -> viewModel.connectDirect(host, port, pw) },
-                    onSelectRecent = { pendingRecent = it },
+                    onSelectRecent = { recent ->
+                        val sameAcctHost = recent.mode == ConnectionMode.DeviceId &&
+                            accountPeers.any { it.deviceId == recent.target && it.hostEnabled }
+                        if (sameAcctHost && rendezvousStatus.registered) {
+                            viewModel.connectByDeviceId(recent.target, "", recent.label)
+                        } else {
+                            pendingRecent = recent
+                        }
+                    },
                     onRemoveRecent = { viewModel.removeRecent(it) },
                     onNotify = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                 )
@@ -308,10 +327,13 @@ fun HomeScreen(viewModel: MainViewModel) {
 private fun ConnectTab(
     serviceSettings: ServiceSettings,
     rendezvousStatus: RendezvousStatus,
+    accountPeers: List<AccountPeerInfo>,
     controlPrefs: ControlPreferences,
     recentConnections: List<RecentConnection>,
     onOpenSettings: () -> Unit,
     onOpenAccountDialog: () -> Unit,
+    onRefreshAccountPeers: () -> Unit,
+    onConnectSameAccountPeer: (AccountPeerInfo) -> Unit,
     onUpdateControlPrefs: (ControlPreferences) -> Unit,
     onConnectDeviceId: (String, String) -> Unit,
     onConnectDirect: (String, Int, String) -> Unit,
@@ -481,6 +503,130 @@ private fun ConnectTab(
             }
         }
 
+        // Same-Account Online Available Devices Card (Passwordless Direct Connect)
+        if (serviceSettings.isRelayConfigured && serviceSettings.hasAccountSession) {
+            val availablePeers = accountPeers.filter { it.hostEnabled }
+            val controllerOnlyCount = accountPeers.size - availablePeers.size
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(vertical = 12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 8.dp, top = 2.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.DesktopWindows,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = StatusGreen,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "我的账号可用设备",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "同账号设备无需密码，点击一键免密直连",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(
+                            onClick = onRefreshAccountPeers,
+                            enabled = rendezvousStatus.registered,
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新账号设备")
+                        }
+                    }
+
+                    if (!rendezvousStatus.registered) {
+                        Text(
+                            text = "正在连接中继服务并同步账号下的在线设备…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                        )
+                    } else if (availablePeers.isEmpty()) {
+                        Text(
+                            text = if (controllerOnlyCount > 0) {
+                                "当前账号下暂无可被控的其他在线电脑（另有 $controllerOnlyCount 台仅主控设备在线），请在目标电脑开启「允许控制本机」。"
+                            } else {
+                                "当前账号下暂无其他在线可用设备。在目标电脑登录同一成员账号并开启被控后，将自动出现在此处。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                        )
+                    } else {
+                        availablePeers.forEachIndexed { idx, peer ->
+                            if (idx > 0) HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            ListItem(
+                                modifier = Modifier.clickable { onConnectSameAccountPeer(peer) },
+                                headlineContent = {
+                                    Text(
+                                        text = peer.hostName.ifBlank { formatDeviceIdDisplay(peer.deviceId) },
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                supportingContent = {
+                                    Text(
+                                        text = "${formatDeviceIdDisplay(peer.deviceId)} · ${peer.natType.label}",
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                },
+                                leadingContent = {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        modifier = Modifier.size(40.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DesktopWindows,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            )
+                                        }
+                                    }
+                                },
+                                trailingContent = {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = StatusGreen.copy(alpha = 0.16f),
+                                    ) {
+                                        Text(
+                                            text = "免密直连",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = StatusGreen,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        if (controllerOnlyCount > 0) {
+                            Text(
+                                text = "另有 $controllerOnlyCount 台仅主控设备在线（未开启被控）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Main Remote Connect Card
         Card(
             shape = RoundedCornerShape(26.dp),
@@ -547,10 +693,23 @@ private fun ConnectTab(
                     }
                 }
 
+                val currentInputDigits = deviceIdInput.filter { it.isDigit() }
+                val isSameAccountTarget = mode == ConnectionMode.DeviceId &&
+                    currentInputDigits.length == 9 &&
+                    accountPeers.any { it.deviceId == currentInputDigits }
+
                 OutlinedTextField(
                     value = passwordInput,
                     onValueChange = { passwordInput = it },
-                    label = { Text("访问密码（临时密码或无人值守密码）") },
+                    label = {
+                        Text(
+                            if (isSameAccountTarget) {
+                                "访问密码（已匹配同账号设备，可留空免密直连）"
+                            } else {
+                                "访问密码（同账号设备码可留空免密直连）"
+                            },
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
                     trailingIcon = {
                         IconButton(onClick = { showPassword = !showPassword }) {
@@ -590,10 +749,6 @@ private fun ConnectTab(
 
                 Button(
                     onClick = {
-                        if (passwordInput.isEmpty()) {
-                            onNotify("请输入被控端的访问密码")
-                            return@Button
-                        }
                         if (mode == ConnectionMode.DeviceId) {
                             val digits = deviceIdInput.filter { it.isDigit() }
                             if (digits.length != 9) {
@@ -604,8 +759,17 @@ private fun ConnectTab(
                                 onNotify("中继服务未在线，请先在「设置」中配置并启用 Nyan-Desk-Service")
                                 return@Button
                             }
+                            val sameAcct = accountPeers.any { it.deviceId == digits }
+                            if (passwordInput.isEmpty() && !sameAcct) {
+                                onNotify("请输入被控端的访问密码（同账号在线设备可留空免密直连）")
+                                return@Button
+                            }
                             onConnectDeviceId(digits, passwordInput)
                         } else {
+                            if (passwordInput.isEmpty()) {
+                                onNotify("请输入被控端的访问密码")
+                                return@Button
+                            }
                             val host = hostInput.trim()
                             if (host.isEmpty()) {
                                 onNotify("请输入目标主机 IP 地址")

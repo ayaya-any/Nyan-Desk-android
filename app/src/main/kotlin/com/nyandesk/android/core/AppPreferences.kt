@@ -24,7 +24,6 @@ data class ServiceSettings(
     val stunPrimaryPort: Int = ProtocolConstants.DEFAULT_STUN_PRIMARY_PORT,
     val stunSecondaryPort: Int = ProtocolConstants.DEFAULT_STUN_SECONDARY_PORT,
     val relayPort: Int = ProtocolConstants.DEFAULT_RELAY_PORT,
-    val accessKey: String = "",
     val preferP2p: Boolean = true,
     val useTls: Boolean = false,
     val certFingerprint: String = "",
@@ -139,7 +138,6 @@ class AppPreferences(context: Context) {
         stunPrimaryPort = prefs.getInt("svc_stun_p", ProtocolConstants.DEFAULT_STUN_PRIMARY_PORT),
         stunSecondaryPort = prefs.getInt("svc_stun_s", ProtocolConstants.DEFAULT_STUN_SECONDARY_PORT),
         relayPort = prefs.getInt("svc_relay_port", ProtocolConstants.DEFAULT_RELAY_PORT),
-        accessKey = prefs.getString("svc_access_key", "") ?: "",
         preferP2p = prefs.getBoolean("svc_prefer_p2p", true),
         useTls = prefs.getBoolean("svc_use_tls", false),
         certFingerprint = prefs.getString("svc_cert_fp", "") ?: "",
@@ -156,7 +154,6 @@ class AppPreferences(context: Context) {
             .putInt("svc_stun_p", s.stunPrimaryPort)
             .putInt("svc_stun_s", s.stunSecondaryPort)
             .putInt("svc_relay_port", s.relayPort)
-            .putString("svc_access_key", s.accessKey)
             .putBoolean("svc_prefer_p2p", s.preferP2p)
             .putBoolean("svc_use_tls", s.useTls)
             .putString("svc_cert_fp", NyanCrypto.normalizeFingerprint(s.certFingerprint))

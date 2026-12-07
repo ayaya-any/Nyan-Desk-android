@@ -53,7 +53,6 @@ data class RendezvousStatus(
     val accountLoggedIn: Boolean = false,
     val accountUsername: String = "",
     val accountDisplayName: String = "",
-    val accountAuthRequired: Boolean = false,
 )
 
 /**
@@ -148,6 +147,16 @@ class RendezvousClient(
             return
         }
 
+        if (!newSettings.hasAccountSession) {
+            _status.value = RendezvousStatus(
+                enabled = true,
+                registered = false,
+                tlsEnabled = newSettings.useTls,
+                statusText = "请登录普通成员账号以连接中继服务",
+            )
+            return
+        }
+
         running = true
         _status.value = RendezvousStatus(
             enabled = true,
@@ -218,9 +227,6 @@ class RendezvousClient(
             put("type", "account_login")
             put("username", cleanUser)
             put("password", password)
-            if (cfg.accessKey.isNotEmpty()) {
-                put("access_key_hash", NyanCrypto.hashServiceAccessKey(cfg.accessKey))
-            }
         }
 
         val hasLiveSocket = signalSocket?.let { !it.isClosed && it.isConnected } == true && signalOut != null
@@ -276,11 +282,12 @@ class RendezvousClient(
         }
 
         outcome.onSuccess { res ->
-            settings = settings.copy(
+            val updated = settings.copy(
                 accountToken = res.sessionToken,
                 accountUsername = res.username,
                 accountDisplayName = res.displayName,
             )
+            settings = updated
             _status.value = _status.value.copy(
                 accountLoggedIn = true,
                 accountUsername = res.username,
@@ -288,8 +295,10 @@ class RendezvousClient(
             )
             if (signalSocket?.let { !it.isClosed && it.isConnected } == true && signalOut != null) {
                 withContext(Dispatchers.IO) {
-                    sendRegister(settings)
+                    sendRegister(updated)
                 }
+            } else {
+                configureAndStart(updated)
             }
         }
         return outcome
@@ -297,7 +306,7 @@ class RendezvousClient(
 
     suspend fun logoutAccount() {
         val prevTok = settings.accountToken
-        settings = settings.copy(
+        val cleared = settings.copy(
             accountToken = "",
             accountUsername = "",
             accountDisplayName = "",
@@ -311,13 +320,13 @@ class RendezvousClient(
                 sendSignalJson(req)
             }
         }
-        val needAuth = _status.value.accountAuthRequired
-        _status.value = _status.value.copy(
-            registered = if (needAuth) false else _status.value.registered,
-            accountLoggedIn = false,
-            accountUsername = "",
-            accountDisplayName = "",
-            statusText = if (needAuth) "已退出账号（服务端要求登录普通成员账号）" else _status.value.statusText,
+        settings = cleared
+        stop()
+        _status.value = RendezvousStatus(
+            enabled = cleared.enabled,
+            registered = false,
+            tlsEnabled = cleared.useTls,
+            statusText = "已退出账号，请登录普通成员账号以连接中继服务",
         )
     }
 
@@ -493,9 +502,6 @@ class RendezvousClient(
             put("udp_local_port", udpPort)
             if (publicUdpAddr.isNotEmpty()) put("public_udp_addr", publicUdpAddr)
             put("nat_type", natType.wire)
-            if (cfg.accessKey.isNotEmpty()) {
-                put("access_key_hash", NyanCrypto.hashServiceAccessKey(cfg.accessKey))
-            }
             if (cfg.accountToken.isNotBlank()) {
                 put("account_token", cfg.accountToken)
             }
@@ -550,15 +556,10 @@ class RendezvousClient(
                 }
             }
 
-            "account_logout_ack" -> {
-                if (!_status.value.accountAuthRequired && running) {
-                    sendRegister(settings)
-                }
-            }
+            "account_logout_ack" -> Unit
 
             "register_ack" -> {
                 val ok = obj.optBoolean("ok", false)
-                val authRequired = obj.optBoolean("account_auth_required", false)
                 val accountInvalid = obj.optBoolean("account_invalid", false)
                 if (ok) {
                     val observed = obj.optString("observed_ip", "")
@@ -583,7 +584,6 @@ class RendezvousClient(
                         accountLoggedIn = accUser.isNotBlank(),
                         accountUsername = accUser,
                         accountDisplayName = accDisplay,
-                        accountAuthRequired = authRequired,
                     )
 
                     heartbeatJob?.cancel()
@@ -599,11 +599,13 @@ class RendezvousClient(
                 } else {
                     val err = obj.optString("error", "服务注册失败")
                     if (accountInvalid) {
+                        running = false
                         settings = settings.copy(
                             accountToken = "",
                             accountUsername = "",
                             accountDisplayName = "",
                         )
+                        runCatching { signalSocket?.close() }
                         onAccountSessionInvalidated(err)
                     }
                     _status.value = _status.value.copy(
@@ -613,7 +615,6 @@ class RendezvousClient(
                         accountLoggedIn = if (accountInvalid) false else _status.value.accountLoggedIn,
                         accountUsername = if (accountInvalid) "" else _status.value.accountUsername,
                         accountDisplayName = if (accountInvalid) "" else _status.value.accountDisplayName,
-                        accountAuthRequired = authRequired,
                     )
                 }
             }

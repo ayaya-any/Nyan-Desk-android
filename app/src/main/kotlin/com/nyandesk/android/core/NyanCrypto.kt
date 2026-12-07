@@ -36,7 +36,6 @@ object NyanCrypto {
 
     private val rng = SecureRandom()
     private val SESSION_KEYS_INFO = "NyanDesk-v1-SessionKeys".toByteArray(StandardCharsets.US_ASCII)
-    private val SERVICE_KEY_PREFIX = "NyanDesk-Service-Key-v1:".toByteArray(StandardCharsets.US_ASCII)
     private val TEMP_PW_PREFIX = "NyanDesk-TempPw-v2:".toByteArray(StandardCharsets.US_ASCII)
     private val IDENTITY_CHALLENGE_PREFIX = "NyanDesk-Identity-v2:".toByteArray(StandardCharsets.US_ASCII)
 
@@ -232,15 +231,6 @@ object NyanCrypto {
             sig.update(hash32)
             sig.verify(p1363ToDer(signature64))
         }.getOrDefault(false)
-    }
-
-    fun hashServiceAccessKey(accessKey: String): String {
-        if (accessKey.isEmpty()) return ""
-        val keyBytes = accessKey.toByteArray(StandardCharsets.UTF_8)
-        val combined = ByteArray(SERVICE_KEY_PREFIX.size + keyBytes.size)
-        System.arraycopy(SERVICE_KEY_PREFIX, 0, combined, 0, SERVICE_KEY_PREFIX.size)
-        System.arraycopy(keyBytes, 0, combined, SERVICE_KEY_PREFIX.size, keyBytes.size)
-        return sha256(combined).joinToString("") { "%02x".format(it) }
     }
 
     fun deriveSessionKeys(

@@ -168,11 +168,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                                 } else {
                                     "登录普通成员账号"
                                 },
-                                tint = when {
-                                    serviceSettings.hasAccountSession -> StatusGreen
-                                    rendezvousStatus.accountAuthRequired -> StatusAmber
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                                tint = if (serviceSettings.hasAccountSession) StatusGreen else StatusAmber,
                             )
                         }
                     }
@@ -414,7 +410,7 @@ private fun ConnectTab(
         // Member Account Entry Card (ONLY rendered when Relay Service is configured)
         if (serviceSettings.isRelayConfigured) {
             val loggedIn = serviceSettings.hasAccountSession
-            val needAuth = !loggedIn && rendezvousStatus.accountAuthRequired
+            val needAuth = !loggedIn
             Card(
                 onClick = onOpenAccountDialog,
                 shape = RoundedCornerShape(22.dp),
@@ -449,7 +445,7 @@ private fun ConnectTab(
                         Icon(
                             imageVector = Icons.Rounded.Person,
                             contentDescription = null,
-                            tint = if (loggedIn) StatusGreen else if (needAuth) StatusAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (loggedIn) StatusGreen else StatusAmber,
                         )
                     }
                     Spacer(Modifier.width(12.dp))
@@ -457,10 +453,8 @@ private fun ConnectTab(
                         Text(
                             text = if (loggedIn) {
                                 "${serviceSettings.accountDisplayName.ifBlank { serviceSettings.accountUsername }} (@${serviceSettings.accountUsername})"
-                            } else if (needAuth) {
-                                "请登录普通成员账号"
                             } else {
-                                "中继服务成员账号"
+                                "请登录普通成员账号"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
@@ -470,10 +464,8 @@ private fun ConnectTab(
                         Text(
                             text = if (loggedIn) {
                                 "普通成员已登录 · 点击管理账号或退出"
-                            } else if (needAuth) {
-                                "服务端已开启强制账号登录（管理员仅限登录后台）"
                             } else {
-                                "点击登录普通成员账号以绑定本机到成员工作台"
+                                "连接中继服务器必须先登录普通成员账号（管理员仅限后台）"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -805,7 +797,6 @@ private fun SettingsTab(
     var stunPrimary by remember(serviceSettings) { mutableStateOf(serviceSettings.stunPrimaryPort.toString()) }
     var stunSecondary by remember(serviceSettings) { mutableStateOf(serviceSettings.stunSecondaryPort.toString()) }
     var relayPort by remember(serviceSettings) { mutableStateOf(serviceSettings.relayPort.toString()) }
-    var accessKey by remember(serviceSettings) { mutableStateOf(serviceSettings.accessKey) }
     var preferP2p by remember(serviceSettings) { mutableStateOf(serviceSettings.preferP2p) }
     var useTls by remember(serviceSettings) { mutableStateOf(serviceSettings.useTls) }
     var certFingerprint by remember(serviceSettings) { mutableStateOf(serviceSettings.certFingerprint) }
@@ -927,14 +918,6 @@ private fun SettingsTab(
                     )
                 }
 
-                OutlinedTextField(
-                    value = accessKey,
-                    onValueChange = { accessKey = it },
-                    label = { Text("服务端接入密钥 Access Key（可选）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -992,7 +975,6 @@ private fun SettingsTab(
                                 stunPrimaryPort = stunPrimary.toIntOrNull() ?: ProtocolConstants.DEFAULT_STUN_PRIMARY_PORT,
                                 stunSecondaryPort = stunSecondary.toIntOrNull() ?: ProtocolConstants.DEFAULT_STUN_SECONDARY_PORT,
                                 relayPort = relayPort.toIntOrNull() ?: ProtocolConstants.DEFAULT_RELAY_PORT,
-                                accessKey = accessKey.trim(),
                                 preferP2p = preferP2p,
                                 useTls = useTls,
                                 certFingerprint = certFingerprint.trim(),
@@ -1020,10 +1002,8 @@ private fun SettingsTab(
                             Text(
                                 text = if (serviceSettings.hasAccountSession) {
                                     "已登录普通成员：${serviceSettings.accountDisplayName.ifBlank { serviceSettings.accountUsername }} (@${serviceSettings.accountUsername})"
-                                } else if (rendezvousStatus.accountAuthRequired) {
-                                    "服务端要求登录普通成员账号后才能接入"
                                 } else {
-                                    "未登录（仅支持普通成员账号登录客户端）"
+                                    "连接中继服务器必须登录普通成员账号（管理员仅限登录后台）"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

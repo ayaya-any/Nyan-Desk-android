@@ -25,17 +25,29 @@ import java.util.concurrent.atomic.AtomicLong
  * - O(N) growable receive byte buffer with read/write cursor (no per-chunk full-buffer copies)
  */
 class SecureConnection(
-    private val transport: ByteTransport,
+    @Volatile
+    private var transport: ByteTransport,
 ) {
     private data class PendingFrame(val type: MsgType, val payload: ByteArray)
 
     private val queueLock = Any()
     private val writeLock = Any()
+    private val recvLock = Any()
     private val queues = Array(PacketPriority.TIER_COUNT) { ArrayDeque<PendingFrame>() }
     private val tierBytes = LongArray(PacketPriority.TIER_COUNT)
     private var draining = false
     private var retryJob: Job? = null
     private var activeScope: CoroutineScope? = null
+    private val transportGeneration = AtomicLong(1L)
+
+    @Volatile
+    private var customTransportLabel: String? = null
+    @Volatile
+    private var onMessageCb: ((MsgType, ByteArray) -> Unit)? = null
+    @Volatile
+    private var onDisconnectedCb: (() -> Unit)? = null
+    @Volatile
+    private var onErrorCb: ((String) -> Unit)? = null
 
     // O(N) growable receive ring/linear buffer with cursor
     private var recvBuf = ByteArray(65536)
@@ -60,7 +72,7 @@ class SecureConnection(
     private val mediaReassembler = MediaDatagramReassembler()
     private var lastMediaAckSentMs = 0L
 
-    val transportLabel: String get() = transport.transportKind.label
+    val transportLabel: String get() = customTransportLabel ?: transport.transportKind.label
     val transportKind: TransportKind get() = transport.transportKind
     val peerAddress: String get() = transport.peerAddress
     val peerPort: Int get() = transport.peerPort
@@ -288,15 +300,108 @@ class SecureConnection(
         onError: (String) -> Unit,
     ) {
         activeScope = scope
-        (transport as? ReliableUdpChannel)?.setMediaDatagramCallback { dgram ->
-            processIncomingMediaDatagram(dgram, onMessage)
+        onMessageCb = onMessage
+        onDisconnectedCb = onDisconnected
+        onErrorCb = onError
+        val gen = transportGeneration.get()
+        attachTransportCallbacks(scope, transport, gen)
+    }
+
+    private fun attachTransportCallbacks(
+        scope: CoroutineScope,
+        target: ByteTransport,
+        gen: Long,
+    ) {
+        (target as? ReliableUdpChannel)?.setMediaDatagramCallback { dgram ->
+            if (transportGeneration.get() != gen) return@setMediaDatagramCallback
+            onMessageCb?.let { processIncomingMediaDatagram(dgram, it) }
         }
-        transport.startReading(
+        target.startReading(
             scope = scope,
-            onData = { chunk -> processIncomingBytes(chunk, onMessage, onError) },
-            onClosed = onDisconnected,
-            onError = onError,
+            onData = { chunk ->
+                if (transportGeneration.get() != gen) return@startReading
+                val onMsg = onMessageCb ?: return@startReading
+                val onErr = onErrorCb ?: return@startReading
+                synchronized(recvLock) {
+                    if (transportGeneration.get() != gen) return@synchronized
+                    processIncomingBytes(chunk, onMsg, onErr)
+                }
+            },
+            onClosed = {
+                if (transportGeneration.get() == gen) {
+                    onDisconnectedCb?.invoke()
+                }
+            },
+            onError = { err ->
+                if (transportGeneration.get() == gen) {
+                    onErrorCb?.invoke(err)
+                }
+            },
         )
+    }
+
+    /**
+     * Atomically hot-swaps the active encrypted transport (e.g., Relay TCP -> authenticated P2P
+     * UDP or P2P TCP) using generation-tagged callbacks so retiring the previous Relay socket
+     * never disconnects the active session.
+     */
+    fun hotSwapTransport(
+        newTransport: ByteTransport,
+        sendKey32: ByteArray,
+        sendSalt4: ByteArray,
+        recvKey32: ByteArray,
+        recvSalt4: ByteArray,
+        initialBytes: ByteArray = ByteArray(0),
+        overrideLabel: String? = null,
+    ): Boolean {
+        val scope = activeScope ?: return false
+        val oldTransport = transport
+        val nextGen = transportGeneration.incrementAndGet()
+
+        synchronized(writeLock) {
+            synchronized(recvLock) {
+                (oldTransport as? ReliableUdpChannel)?.setMediaDatagramCallback(null)
+                synchronized(mediaReassemblerLock) {
+                    mediaReassembler.reset()
+                }
+                sendCipher = Aes256GcmCipher(sendKey32, sendSalt4)
+                recvCipher = Aes256GcmCipher(recvKey32, recvSalt4)
+                sendSeq = 0L
+                recvSeq = 0L
+                encrypted = true
+                recvReadPos = 0
+                recvWritePos = 0
+                transport = newTransport
+                customTransportLabel = overrideLabel
+                if (newTransport !is ReliableUdpChannel) {
+                    udpMediaDatagramsEnabled = false
+                }
+            }
+        }
+
+        attachTransportCallbacks(scope, newTransport, nextGen)
+
+        if (initialBytes.isNotEmpty()) {
+            val onMsg = onMessageCb
+            val onErr = onErrorCb
+            if (onMsg != null && onErr != null) {
+                synchronized(recvLock) {
+                    if (transportGeneration.get() == nextGen) {
+                        processIncomingBytes(initialBytes, onMsg, onErr)
+                    }
+                }
+            }
+        }
+
+        // Flush any queued frames over the new P2P transport immediately
+        drainOutgoingQueues(forceAll = false)
+
+        // Gracefully retire old Relay socket after 150ms so buffered bytes flush cleanly
+        scope.launch(Dispatchers.IO) {
+            delay(150)
+            runCatching { oldTransport.close() }
+        }
+        return true
     }
 
     private fun processIncomingMediaDatagram(

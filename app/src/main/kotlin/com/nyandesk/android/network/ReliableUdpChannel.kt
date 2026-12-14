@@ -1,9 +1,14 @@
 package com.nyandesk.android.network
 
+import com.nyandesk.android.core.NatType
+import com.nyandesk.android.core.NyanCrypto
+import com.nyandesk.android.core.PunchStrategy
+import com.nyandesk.android.core.SessionKeys
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -15,14 +20,24 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.util.ArrayDeque
 import java.util.TreeMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
+
+data class TrickleUdpUpdate(
+    val publicUdpAddr: String = "",
+    val publicUdpV6Addr: String = "",
+    val portDelta: Int? = null,
+    val portRandom: Boolean = false,
+    val localUdpAddrs: List<String> = emptyList(),
+)
 
 data class UdpEndpoint(
     val address: InetAddress,
@@ -123,6 +138,268 @@ class ReliableUdpChannel(
                 }
             }
             return out.sortedBy { priorityBucket(it.address) }
+        }
+
+        private fun offsetPort(basePort: Int, offset: Int): Int {
+            val range = 65535 - 1024 + 1
+            val rel = ((basePort - 1024 + offset) % range + range) % range
+            return 1024 + rel
+        }
+
+        /**
+         * Expands predicted ports (`base + k * delta`) starting at `k = 1..window` FIRST so both
+         * Cone <-> LinearSymmetric and Dual LinearSymmetric align on `k = 1`.
+         */
+        fun expandPortPredictEndpoints(
+            base: UdpEndpoint,
+            delta: Int?,
+            window: Int = 24,
+            includeJitter: Boolean = true,
+        ): List<UdpEndpoint> {
+            val step = delta?.takeIf { it != 0 && abs(it) <= 64 } ?: 1
+            val w = window.coerceIn(4, 96)
+            val out = ArrayList<UdpEndpoint>(w + 16)
+            val seen = HashSet<Int>(w + 16)
+            fun push(port: Int) {
+                if (port in 1024..65535 && seen.add(port)) {
+                    out += UdpEndpoint(base.address, port)
+                }
+            }
+            for (k in 1..w) push(offsetPort(base.port, k * step))
+            push(base.port)
+            if (includeJitter) {
+                for (k in 1..8) push(offsetPort(base.port, k))
+                for (k in 1..4) {
+                    push(offsetPort(base.port, -k * step))
+                    push(offsetPort(base.port, -k))
+                }
+            }
+            return out
+        }
+
+        /**
+         * Generates `count` unique pseudo-random ports biased toward the ephemeral range inferred
+         * from the peer's observed STUN port (`49152..65535` IANA or `32768..65535` Linux/Android).
+         */
+        fun generateBirthdayPorts(
+            observedPort: Int,
+            count: Int,
+            exclude: MutableSet<Int>,
+        ): List<Int> {
+            val rng = SecureRandom()
+            val primaryMin: Int
+            val primaryMax: Int
+            val primaryShare: Int
+            when {
+                observedPort >= 49152 -> {
+                    primaryMin = 49152; primaryMax = 65535; primaryShare = (count * 75) / 100
+                }
+                observedPort >= 32768 -> {
+                    primaryMin = 32768; primaryMax = 65535; primaryShare = (count * 75) / 100
+                }
+                else -> {
+                    primaryMin = 1024; primaryMax = 65535; primaryShare = count
+                }
+            }
+            val primarySpan = primaryMax - primaryMin + 1
+            val fullSpan = 65535 - 1024 + 1
+            val out = ArrayList<Int>(count)
+            var attempts = 0
+            while (out.size < primaryShare && attempts < count * 8) {
+                attempts++
+                val p = primaryMin + rng.nextInt(primarySpan)
+                if (exclude.add(p)) out += p
+            }
+            attempts = 0
+            while (out.size < count && attempts < count * 8) {
+                attempts++
+                val p = 1024 + rng.nextInt(fullSpan)
+                if (exclude.add(p)) out += p
+            }
+            return out
+        }
+
+        /**
+         * Executes multi-strategy NAT hole-punching (RTT delay sync, PortPredict, BirthdaySpray
+         * mobile 64x256, IPv6-first, and live Trickle candidate updates), returning the established
+         * `ReliableUdpChannel` (which may promote one of the BirthdaySpray ephemeral sockets).
+         */
+        suspend fun punchWithPlan(
+            scope: CoroutineScope,
+            primarySocket: DatagramSocket,
+            sessionToken: String,
+            strategy: PunchStrategy,
+            punchDelayMs: Int,
+            localNatType: NatType,
+            localPortRandom: Boolean,
+            peerNatType: NatType,
+            peerPortDelta: Int?,
+            peerPortRandom: Boolean,
+            peerPublicAddr: String,
+            peerPublicV6Addr: String,
+            peerLocalAddrs: List<String>,
+            trickleChannel: Channel<TrickleUdpUpdate>? = null,
+            timeoutMs: Int = 8500,
+            birthdaySocketCount: Int = 64,
+            birthdaySprayPorts: Int = 256,
+        ): ReliableUdpChannel? {
+            if (strategy == PunchStrategy.BirthdaySpray) {
+                val iAmMultiSocketOpener = (localNatType == NatType.Symmetric && peerNatType != NatType.Symmetric) ||
+                    (localPortRandom && !peerPortRandom)
+                if (iAmMultiSocketOpener) {
+                    return runBirthdayMultiSocketOpener(
+                        scope = scope,
+                        primarySocket = primarySocket,
+                        sessionToken = sessionToken,
+                        punchDelayMs = punchDelayMs,
+                        initialTargets = parseEndpoints(
+                            buildList {
+                                if (peerPublicV6Addr.isNotBlank()) add(peerPublicV6Addr)
+                                if (peerPublicAddr.isNotBlank()) add(peerPublicAddr)
+                                addAll(peerLocalAddrs)
+                            },
+                        ),
+                        trickleChannel = trickleChannel,
+                        timeoutMs = timeoutMs,
+                        socketCount = birthdaySocketCount.coerceIn(16, 128),
+                    )
+                }
+            }
+
+            val ch = ReliableUdpChannel(primarySocket)
+            val ok = ch.punchAdvanced(
+                scope = scope,
+                sessionToken = sessionToken,
+                strategy = strategy,
+                punchDelayMs = punchDelayMs,
+                bothSymmetric = localNatType == NatType.Symmetric && peerNatType == NatType.Symmetric,
+                peerNatType = peerNatType,
+                peerPortDelta = peerPortDelta,
+                peerPublicAddr = peerPublicAddr,
+                peerPublicV6Addr = peerPublicV6Addr,
+                peerLocalAddrs = peerLocalAddrs,
+                trickleChannel = trickleChannel,
+                timeoutMs = timeoutMs,
+                birthdaySprayPorts = birthdaySprayPorts.coerceIn(64, 512),
+            )
+            return if (ok) ch else null
+        }
+
+        private suspend fun runBirthdayMultiSocketOpener(
+            scope: CoroutineScope,
+            primarySocket: DatagramSocket,
+            sessionToken: String,
+            punchDelayMs: Int,
+            initialTargets: List<UdpEndpoint>,
+            trickleChannel: Channel<TrickleUdpUpdate>?,
+            timeoutMs: Int,
+            socketCount: Int,
+        ): ReliableUdpChannel? {
+            val tokBytes = sessionToken.toByteArray(StandardCharsets.US_ASCII)
+            val punchPkt = buildPacket(PKT_PUNCH, 0, 0, 0, tokBytes)
+            val ackPkt = buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokBytes)
+            val targets = CopyOnWriteArrayList(initialTargets)
+            val sockets = ArrayList<DatagramSocket>(socketCount)
+            sockets += primarySocket
+            repeat(socketCount - 1) {
+                runCatching { DatagramSocket() }.getOrNull()?.let { s ->
+                    runCatching { s.soTimeout = 120 }
+                    sockets += s
+                }
+            }
+            runCatching { primarySocket.soTimeout = 120 }
+
+            val winner = CompletableDeferred<Triple<DatagramSocket, InetAddress, Int>?>()
+            val jobs = ArrayList<Job>(sockets.size + 1)
+
+            if (trickleChannel != null) {
+                jobs += scope.launch(Dispatchers.IO) {
+                    for (upd in trickleChannel) {
+                        val extra = parseEndpoints(
+                            buildList {
+                                if (upd.publicUdpV6Addr.isNotBlank()) add(upd.publicUdpV6Addr)
+                                if (upd.publicUdpAddr.isNotBlank()) add(upd.publicUdpAddr)
+                                addAll(upd.localUdpAddrs)
+                            },
+                        )
+                        for (ep in extra) {
+                            if (targets.none { it.address == ep.address && it.port == ep.port }) {
+                                targets.add(ep)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val delayMs = punchDelayMs.coerceIn(0, 500).toLong()
+            for ((idx, sock) in sockets.withIndex()) {
+                jobs += scope.launch(Dispatchers.IO) {
+                    val stagger = delayMs + ((idx % 16) * 3L)
+                    if (stagger > 0L) delay(stagger)
+                    val buf = ByteArray(1024)
+                    val pkt = DatagramPacket(buf, buf.size)
+                    var lastSendMs = 0L
+                    while (isActive && !winner.isCompleted && !sock.isClosed) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastSendMs >= 360L) {
+                            lastSendMs = now
+                            for (ep in targets) {
+                                runCatching {
+                                    sock.send(DatagramPacket(punchPkt, punchPkt.size, ep.address, ep.port))
+                                }
+                            }
+                        }
+                        try {
+                            pkt.length = buf.size
+                            sock.receive(pkt)
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        } catch (_: Exception) {
+                            break
+                        }
+                        val n = pkt.length
+                        if (n < HEADER_SIZE || readUInt16BE(buf, 0) != MAGIC) continue
+                        val pType = buf[2].toInt() and 0xFF
+                        val pLen = readUInt16BE(buf, 16)
+                        if (HEADER_SIZE + pLen > n) continue
+                        val pl = buf.copyOfRange(HEADER_SIZE, HEADER_SIZE + pLen)
+                        if (!pl.contentEquals(tokBytes)) continue
+                        if (pType == PKT_PUNCH) {
+                            runCatching {
+                                sock.send(DatagramPacket(ackPkt, ackPkt.size, pkt.address, pkt.port))
+                                sock.send(DatagramPacket(punchPkt, punchPkt.size, pkt.address, pkt.port))
+                            }
+                        } else if (pType == PKT_PUNCH_ACK) {
+                            runCatching {
+                                sock.send(DatagramPacket(ackPkt, ackPkt.size, pkt.address, pkt.port))
+                            }
+                            if (winner.complete(Triple(sock, pkt.address, pkt.port))) {
+                                return@launch
+                            }
+                        }
+                    }
+                }
+            }
+
+            val won = try {
+                withTimeout(timeoutMs.coerceAtLeast(1500).toLong()) { winner.await() }
+            } catch (_: Exception) {
+                null
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+
+            if (won == null) {
+                sockets.forEach { runCatching { it.close() } }
+                return null
+            }
+            val (winSock, peerAddr, peerPort) = won
+            for (s in sockets) {
+                if (s !== winSock) runCatching { s.close() }
+            }
+            val ch = ReliableUdpChannel(winSock)
+            ch.adoptEstablished(scope, sessionToken, peerAddr, peerPort)
+            return ch
         }
 
         fun buildPacket(
@@ -339,6 +616,232 @@ class ReliableUdpChannel(
         return ok
     }
 
+    internal fun adoptEstablished(
+        scope: CoroutineScope,
+        sessionToken: String,
+        peerAddr: InetAddress,
+        peerPort: Int,
+    ) {
+        tokenBytes = sessionToken.toByteArray(StandardCharsets.US_ASCII)
+        runCatching { socket.soTimeout = 100 }
+        remoteAddr = peerAddr
+        remotePort = peerPort
+        gotPeerPunch = true
+        gotPeerAck = true
+        val now = System.currentTimeMillis()
+        established = true
+        lastPeerActivityMs = now
+        lastPacingRefillMs = now
+        val dummy = CompletableDeferred(true)
+        startReceiveLoop(scope, dummy)
+        startArqAndKeepAlive(scope)
+    }
+
+    internal suspend fun punchAdvanced(
+        scope: CoroutineScope,
+        sessionToken: String,
+        strategy: PunchStrategy,
+        punchDelayMs: Int,
+        bothSymmetric: Boolean,
+        peerNatType: NatType,
+        peerPortDelta: Int?,
+        peerPublicAddr: String,
+        peerPublicV6Addr: String,
+        peerLocalAddrs: List<String>,
+        trickleChannel: Channel<TrickleUdpUpdate>?,
+        timeoutMs: Int,
+        birthdaySprayPorts: Int,
+    ): Boolean {
+        tokenBytes = sessionToken.toByteArray(StandardCharsets.US_ASCII)
+        socket.soTimeout = 100
+
+        var curPubV4 = peerPublicAddr
+        var curPubV6 = peerPublicV6Addr
+        var curDelta = peerPortDelta
+        val curLocals = CopyOnWriteArrayList(peerLocalAddrs)
+
+        fun buildCurrentTargets(): List<UdpEndpoint> {
+            val raw = ArrayList<UdpEndpoint>()
+            if (curPubV6.isNotBlank()) raw += parseEndpoints(listOf(curPubV6))
+            val pubEp = if (curPubV4.isNotBlank()) parseEndpoints(listOf(curPubV4)).firstOrNull() else null
+            if (pubEp != null) {
+                if (strategy == PunchStrategy.PortPredict || peerNatType == NatType.Symmetric) {
+                    raw += expandPortPredictEndpoints(pubEp, curDelta, 24, !bothSymmetric)
+                } else {
+                    raw += pubEp
+                }
+            }
+            if (!(bothSymmetric && pubEp != null)) {
+                raw += parseEndpoints(curLocals)
+            }
+            return if (strategy == PunchStrategy.Ipv6First) {
+                raw.sortedBy { priorityBucket(it.address) }
+            } else {
+                raw
+            }
+        }
+
+        val punched = CompletableDeferred<Boolean>()
+        startReceiveLoop(scope, punched)
+
+        val targetsLock = Any()
+        var activeTargets = buildCurrentTargets()
+        val sprayedPorts = HashSet<Int>(birthdaySprayPorts * 4)
+
+        val trickleJob = if (trickleChannel != null) {
+            scope.launch(Dispatchers.IO) {
+                for (upd in trickleChannel) {
+                    if (established || closed.get()) break
+                    synchronized(targetsLock) {
+                        if (upd.publicUdpAddr.isNotBlank()) curPubV4 = upd.publicUdpAddr
+                        if (upd.publicUdpV6Addr.isNotBlank()) curPubV6 = upd.publicUdpV6Addr
+                        if (upd.portDelta != null) curDelta = upd.portDelta
+                        for (loc in upd.localUdpAddrs) {
+                            if (!curLocals.contains(loc)) curLocals.add(loc)
+                        }
+                        activeTargets = buildCurrentTargets()
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        val senderJob = scope.launch(Dispatchers.IO) {
+            if (punchDelayMs > 0) delay(punchDelayMs.coerceAtMost(500).toLong())
+            val punchPkt = buildPacket(PKT_PUNCH, 0, 0, 0, tokenBytes)
+            if (strategy == PunchStrategy.BirthdaySpray) {
+                while (isActive && !established && !closed.get()) {
+                    val pubEp = synchronized(targetsLock) {
+                        if (curPubV4.isNotBlank()) parseEndpoints(listOf(curPubV4)).firstOrNull() else null
+                    }
+                    val directExtras = synchronized(targetsLock) {
+                        parseEndpoints(
+                            buildList {
+                                if (curPubV6.isNotBlank()) add(curPubV6)
+                                addAll(curLocals)
+                                if (curPubV4.isNotBlank()) add(curPubV4)
+                            },
+                        )
+                    }
+                    for (ep in directExtras) {
+                        if (established || closed.get()) break
+                        sendRaw(punchPkt, ep.address, ep.port)
+                    }
+                    if (pubEp != null) {
+                        if (sprayedPorts.size > 60_000) sprayedPorts.clear()
+                        val ports = generateBirthdayPorts(pubEp.port, birthdaySprayPorts, sprayedPorts)
+                        var sent = 0
+                        for (p in ports) {
+                            if (established || closed.get()) break
+                            sendRaw(punchPkt, pubEp.address, p)
+                            sent++
+                            if (sent % 16 == 0) delay(15)
+                        }
+                    }
+                    val peer = remoteAddr
+                    val port = remotePort
+                    if (gotPeerPunch && peer != null && port > 0) {
+                        sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), peer, port)
+                    }
+                    delay(300)
+                }
+            } else {
+                val intervalMs = if (strategy == PunchStrategy.PortPredict) 110L else 60L
+                while (isActive && !established && !closed.get()) {
+                    val snapshot = synchronized(targetsLock) { activeTargets }
+                    for ((idx, ep) in snapshot.withIndex()) {
+                        if (established || closed.get()) break
+                        sendRaw(punchPkt, ep.address, ep.port)
+                        if (snapshot.size > 16 && (idx + 1) % 16 == 0) delay(2)
+                    }
+                    val peer = remoteAddr
+                    val port = remotePort
+                    if (gotPeerPunch && peer != null && port > 0) {
+                        sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), peer, port)
+                    }
+                    delay(intervalMs)
+                }
+            }
+        }
+
+        val ok = try {
+            withTimeout(timeoutMs.coerceAtLeast(1000).toLong()) { punched.await() }
+        } catch (_: Exception) {
+            false
+        } finally {
+            senderJob.cancel()
+            trickleJob?.cancel()
+        }
+
+        if (ok) {
+            startArqAndKeepAlive(scope)
+        } else {
+            close()
+        }
+        return ok
+    }
+
+    /**
+     * Performs the client side of the 41-byte `"NYUP"` HMAC-SHA256 path-upgrade handshake on this
+     * established `ReliableUdpChannel`, returning `(freshEpochKeys, anyTrailingStreamBytes)`.
+     */
+    suspend fun performClientPathUpgradeHandshake(
+        scope: CoroutineScope,
+        authKey32: ByteArray,
+        epoch: Int,
+        sessionToken: String,
+        timeoutMs: Long = 3000L,
+    ): Pair<SessionKeys, ByteArray>? {
+        val myPkt = NyanCrypto.buildPathUpgradePacket(authKey32, epoch, isHost = false, sessionToken = sessionToken)
+        val ready = CompletableDeferred<ByteArray?>()
+        val acc = ByteArrayOutputStream(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN)
+
+        startReading(
+            scope = scope,
+            onData = { chunk ->
+                synchronized(acc) {
+                    acc.write(chunk)
+                    if (acc.size() >= NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN && !ready.isCompleted) {
+                        ready.complete(acc.toByteArray())
+                    }
+                }
+            },
+            onClosed = {
+                if (!ready.isCompleted) ready.complete(null)
+            },
+            onError = {
+                if (!ready.isCompleted) ready.complete(null)
+            },
+        )
+
+        if (!write(myPkt)) {
+            close()
+            return null
+        }
+
+        val raw = try {
+            withTimeout(timeoutMs) { ready.await() }
+        } catch (_: Exception) {
+            null
+        } ?: run {
+            close()
+            return null
+        }
+
+        if (!NyanCrypto.verifyPathUpgradePacket(raw, authKey32, epoch, expectPeerIsHost = true, sessionToken = sessionToken)) {
+            close()
+            return null
+        }
+        val leftover = if (raw.size > NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN) {
+            raw.copyOfRange(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN, raw.size)
+        } else {
+            ByteArray(0)
+        }
+        val keys = NyanCrypto.derivePathUpgradeKeys(authKey32, epoch, sessionToken)
+        return keys to leftover
+    }
+
     override fun startReading(
         scope: CoroutineScope,
         onData: (ByteArray) -> Unit,
@@ -439,14 +942,17 @@ class ReliableUdpChannel(
                 val senderPort = packet.port
 
                 if (!established) {
-                    if (pktType == PKT_PUNCH && payload.contentEquals(tokenBytes)) {
+                    val lockedAddr = remoteAddr
+                    val lockedPort = remotePort
+                    val fromLocked = lockedAddr == null || (lockedAddr == sender && lockedPort == senderPort)
+                    if (pktType == PKT_PUNCH && payload.contentEquals(tokenBytes) && fromLocked) {
                         remoteAddr = sender
                         remotePort = senderPort
                         gotPeerPunch = true
                         val ackPkt = buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes)
                         sendRaw(ackPkt, sender, senderPort)
                         sendRaw(ackPkt, sender, senderPort)
-                    } else if (pktType == PKT_PUNCH_ACK && payload.contentEquals(tokenBytes)) {
+                    } else if (pktType == PKT_PUNCH_ACK && payload.contentEquals(tokenBytes) && fromLocked) {
                         remoteAddr = sender
                         remotePort = senderPort
                         gotPeerAck = true

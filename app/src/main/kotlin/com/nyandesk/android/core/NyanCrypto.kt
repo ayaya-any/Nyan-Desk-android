@@ -36,6 +36,10 @@ object NyanCrypto {
 
     private val rng = SecureRandom()
     private val SESSION_KEYS_INFO = "NyanDesk-v1-SessionKeys".toByteArray(StandardCharsets.US_ASCII)
+    private val PATH_UPGRADE_KEYS_INFO = "NyanDesk-v2-PathUpgradeKeys".toByteArray(StandardCharsets.US_ASCII)
+    private val PATH_UPGRADE_MAC_PREFIX = "NyanDesk-v2-PathUpgradeMac:".toByteArray(StandardCharsets.US_ASCII)
+    val PATH_UPGRADE_MAGIC: ByteArray = "NYUP".toByteArray(StandardCharsets.US_ASCII)
+    const val PATH_UPGRADE_HANDSHAKE_LEN: Int = 41
     private val TEMP_PW_PREFIX = "NyanDesk-TempPw-v2:".toByteArray(StandardCharsets.US_ASCII)
     private val SAME_ACCOUNT_PREFIX = "NyanDesk-SameAccount-v2:".toByteArray(StandardCharsets.US_ASCII)
     private val IDENTITY_CHALLENGE_PREFIX = "NyanDesk-Identity-v2:".toByteArray(StandardCharsets.US_ASCII)
@@ -273,6 +277,98 @@ object NyanCrypto {
         System.arraycopy(serverNonce, 0, data, pos, serverNonce.size); pos += serverNonce.size
         System.arraycopy(clientNonce, 0, data, pos, clientNonce.size)
         return hmacSha256(authKey, data)
+    }
+
+    /**
+     * Derives fresh epoch AES-256-GCM keys for Relay -> P2P hot-upgrade, wire-identical to
+     * `nyan_crypto::derive_path_upgrade_keys`.
+     */
+    fun derivePathUpgradeKeys(
+        authKey32: ByteArray,
+        epoch: Int,
+        sessionToken: String,
+    ): SessionKeys {
+        val tokBytes = sessionToken.toByteArray(StandardCharsets.UTF_8)
+        val salt = ByteArray(4 + tokBytes.size)
+        salt[0] = ((epoch ushr 24) and 0xFF).toByte()
+        salt[1] = ((epoch ushr 16) and 0xFF).toByte()
+        salt[2] = ((epoch ushr 8) and 0xFF).toByte()
+        salt[3] = (epoch and 0xFF).toByte()
+        System.arraycopy(tokBytes, 0, salt, 4, tokBytes.size)
+
+        val material = hkdfSha256(authKey32, salt, PATH_UPGRADE_KEYS_INFO, 104)
+        return SessionKeys(
+            c2sKey = material.copyOfRange(0, 32),
+            c2sSalt = material.copyOfRange(32, 36),
+            s2cKey = material.copyOfRange(36, 68),
+            s2cSalt = material.copyOfRange(68, 72),
+            authKey = material.copyOfRange(72, 104),
+        )
+    }
+
+    /**
+     * Computes 32-byte mutual authentication proof for `"NYUP"` path upgrade (`roleTag`: `0=Host`, `1=Client`),
+     * wire-identical to `nyan_crypto::compute_path_upgrade_proof`.
+     */
+    fun computePathUpgradeProof(
+        authKey32: ByteArray,
+        epoch: Int,
+        roleTag: Int,
+        sessionToken: String,
+    ): ByteArray {
+        val tokBytes = sessionToken.toByteArray(StandardCharsets.UTF_8)
+        val data = ByteArray(PATH_UPGRADE_MAC_PREFIX.size + 5 + tokBytes.size)
+        var pos = 0
+        System.arraycopy(PATH_UPGRADE_MAC_PREFIX, 0, data, pos, PATH_UPGRADE_MAC_PREFIX.size)
+        pos += PATH_UPGRADE_MAC_PREFIX.size
+        data[pos++] = ((epoch ushr 24) and 0xFF).toByte()
+        data[pos++] = ((epoch ushr 16) and 0xFF).toByte()
+        data[pos++] = ((epoch ushr 8) and 0xFF).toByte()
+        data[pos++] = (epoch and 0xFF).toByte()
+        data[pos++] = (roleTag and 0xFF).toByte()
+        System.arraycopy(tokBytes, 0, data, pos, tokBytes.size)
+        return hmacSha256(authKey32, data)
+    }
+
+    fun buildPathUpgradePacket(
+        authKey32: ByteArray,
+        epoch: Int,
+        isHost: Boolean,
+        sessionToken: String,
+    ): ByteArray {
+        val roleTag = if (isHost) 0 else 1
+        val proof = computePathUpgradeProof(authKey32, epoch, roleTag, sessionToken)
+        val out = ByteArray(PATH_UPGRADE_HANDSHAKE_LEN)
+        System.arraycopy(PATH_UPGRADE_MAGIC, 0, out, 0, 4)
+        out[4] = ((epoch ushr 24) and 0xFF).toByte()
+        out[5] = ((epoch ushr 16) and 0xFF).toByte()
+        out[6] = ((epoch ushr 8) and 0xFF).toByte()
+        out[7] = (epoch and 0xFF).toByte()
+        out[8] = roleTag.toByte()
+        System.arraycopy(proof, 0, out, 9, 32)
+        return out
+    }
+
+    fun verifyPathUpgradePacket(
+        pkt: ByteArray,
+        authKey32: ByteArray,
+        expectedEpoch: Int,
+        expectPeerIsHost: Boolean,
+        sessionToken: String,
+    ): Boolean {
+        if (pkt.size < PATH_UPGRADE_HANDSHAKE_LEN) return false
+        for (i in 0 until 4) {
+            if (pkt[i] != PATH_UPGRADE_MAGIC[i]) return false
+        }
+        val epoch = ((pkt[4].toInt() and 0xFF) shl 24) or
+            ((pkt[5].toInt() and 0xFF) shl 16) or
+            ((pkt[6].toInt() and 0xFF) shl 8) or
+            (pkt[7].toInt() and 0xFF)
+        if (epoch != expectedEpoch) return false
+        val expectedRole = if (expectPeerIsHost) 0 else 1
+        if ((pkt[8].toInt() and 0xFF) != expectedRole) return false
+        val expectedProof = computePathUpgradeProof(authKey32, epoch, expectedRole, sessionToken)
+        return constantTimeEqual(pkt.copyOfRange(9, 41), expectedProof)
     }
 
     internal fun toFixedUnsigned32(value: BigInteger): ByteArray {

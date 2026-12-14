@@ -31,6 +31,7 @@ enum class MsgType(val code: Int) {
     Disconnect(0x0106),
     NetworkFeedback(0x0107),
     CodecCapabilities(0x0108),
+    PathUpgrade(0x0109),
 
     // Media
     VideoFrame(0x0200),
@@ -82,6 +83,7 @@ enum class PacketPriority(val level: Int) {
             MsgType.Disconnect,
             MsgType.NetworkFeedback,
             MsgType.CodecCapabilities,
+            MsgType.PathUpgrade,
             MsgType.MouseEvent,
             MsgType.KeyEvent,
             MsgType.SpecialAction,
@@ -254,6 +256,19 @@ enum class NatType(val wire: String, val label: String) {
 
     companion object {
         fun fromWire(value: String): NatType = entries.firstOrNull { it.wire == value } ?: Unknown
+    }
+}
+
+enum class PunchStrategy(val wire: String, val label: String) {
+    Direct("direct", "直连打洞"),
+    Ipv6First("ipv6_first", "IPv6 优先双栈穿透"),
+    PortPredict("port_predict", "线性端口预测穿透"),
+    BirthdaySpray("birthday_spray", "生日悖论多口穿透"),
+    TcpSimultaneous("tcp_simultaneous", "TCP 同时打开穿透");
+
+    companion object {
+        fun fromWire(value: String): PunchStrategy =
+            entries.firstOrNull { it.wire == value } ?: Direct
     }
 }
 

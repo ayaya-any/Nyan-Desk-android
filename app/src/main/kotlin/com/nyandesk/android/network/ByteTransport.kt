@@ -15,6 +15,7 @@ enum class TransportKind(val label: String) {
     DirectTcp("直连 TCP"),
     RelayTcp("中继转发"),
     P2pUdp("P2P 打洞"),
+    P2pTcp("P2P TCP"),
 }
 
 interface ByteTransport {

@@ -994,4 +994,69 @@ class NyanDeskCoreTests {
         val lateMeta = FecCodec.packMediaHeaderMeta(MsgType.VideoFrame.code, 0, 1)
         assertNull(reassembler.ingestShard(recvCipher, 50L, 1L, lateMeta, lateWire))
     }
+
+    @Test
+    fun testPathUpgradeCryptoAndNyupVerification() {
+        val authKey = ByteArray(32) { (it * 5 + 1).toByte() }
+        val token = "hot-upgrade-session-token-2026"
+
+        val hostPkt = NyanCrypto.buildPathUpgradePacket(authKey, epoch = 1, isHost = true, sessionToken = token)
+        val clientPkt = NyanCrypto.buildPathUpgradePacket(authKey, epoch = 1, isHost = false, sessionToken = token)
+        assertEquals(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN, hostPkt.size)
+        assertEquals(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN, clientPkt.size)
+
+        assertTrue(NyanCrypto.verifyPathUpgradePacket(hostPkt, authKey, expectedEpoch = 1, expectPeerIsHost = true, sessionToken = token))
+        assertTrue(NyanCrypto.verifyPathUpgradePacket(clientPkt, authKey, expectedEpoch = 1, expectPeerIsHost = false, sessionToken = token))
+        // Cross-role, wrong epoch, wrong token, or tampered proof must all fail
+        assertFalse(NyanCrypto.verifyPathUpgradePacket(hostPkt, authKey, expectedEpoch = 1, expectPeerIsHost = false, sessionToken = token))
+        assertFalse(NyanCrypto.verifyPathUpgradePacket(hostPkt, authKey, expectedEpoch = 2, expectPeerIsHost = true, sessionToken = token))
+        assertFalse(NyanCrypto.verifyPathUpgradePacket(hostPkt, authKey, expectedEpoch = 1, expectPeerIsHost = true, sessionToken = "other-token"))
+        val tampered = hostPkt.copyOf()
+        tampered[20] = (tampered[20].toInt() xor 0xFF).toByte()
+        assertFalse(NyanCrypto.verifyPathUpgradePacket(tampered, authKey, expectedEpoch = 1, expectPeerIsHost = true, sessionToken = token))
+
+        val keysEpoch1 = NyanCrypto.derivePathUpgradeKeys(authKey, epoch = 1, sessionToken = token)
+        val keysEpoch2 = NyanCrypto.derivePathUpgradeKeys(authKey, epoch = 2, sessionToken = token)
+        assertFalse(keysEpoch1.c2sKey.contentEquals(keysEpoch1.s2cKey))
+        assertFalse(keysEpoch1.c2sKey.contentEquals(keysEpoch2.c2sKey))
+    }
+
+    @Test
+    fun testNatPortClassificationPortPredictAndBirthdaySpray() {
+        val cone = com.nyandesk.android.network.RendezvousClient.classifyNatObservations(
+            listOf("203.0.113.1" to 40000, "203.0.113.1" to 40000, "203.0.113.1" to 40000),
+        )
+        assertEquals(com.nyandesk.android.core.NatType.OpenOrCone, cone.natType)
+        assertEquals(0, cone.portDelta)
+        assertFalse(cone.portRandom)
+
+        val linear = com.nyandesk.android.network.RendezvousClient.classifyNatObservations(
+            listOf("203.0.113.1" to 40000, "203.0.113.1" to 40003, "203.0.113.1" to 40006),
+        )
+        assertEquals(com.nyandesk.android.core.NatType.Symmetric, linear.natType)
+        assertEquals(3, linear.portDelta)
+        assertFalse(linear.portRandom)
+
+        val randomHard = com.nyandesk.android.network.RendezvousClient.classifyNatObservations(
+            listOf("203.0.113.1" to 41234, "203.0.113.1" to 59876, "203.0.113.1" to 19234),
+        )
+        assertEquals(com.nyandesk.android.core.NatType.Symmetric, randomHard.natType)
+        assertNull(randomHard.portDelta)
+        assertTrue(randomHard.portRandom)
+
+        // PortPredict starts at k=1 (40003, 40006, ...) before k=0 (40000)
+        val base = ReliableUdpChannel.parseEndpoints(listOf("203.0.113.1:40000")).first()
+        val expanded = ReliableUdpChannel.expandPortPredictEndpoints(base, delta = 3, window = 6, includeJitter = false)
+        assertEquals(40003, expanded[0].port)
+        assertEquals(40006, expanded[1].port)
+        assertEquals(40018, expanded[5].port)
+        assertEquals(40000, expanded[6].port)
+
+        // BirthdaySpray biases >= 70% into IANA ephemeral range when observed >= 49152
+        val excluded = HashSet<Int>()
+        val ports = ReliableUdpChannel.generateBirthdayPorts(observedPort = 54321, count = 256, exclude = excluded)
+        assertEquals(256, ports.size)
+        val inIana = ports.count { it >= 49152 }
+        assertTrue("Expected >=180 ports in 49152..65535, got $inIana", inIana >= 180)
+    }
 }

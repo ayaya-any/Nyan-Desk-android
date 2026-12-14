@@ -41,12 +41,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.DataInputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -131,9 +133,12 @@ class RemoteClientSession(
     private var pingJob: Job? = null
     private var feedbackJob: Job? = null
     private var statsJob: Job? = null
+    private var upgradeJob: Job? = null
 
     private var ecdh: EcdhP256KeyPair? = null
     private var pendingKeys: SessionKeys? = null
+    @Volatile
+    private var peerHostCaps: CodecCapabilitiesMsg? = null
     private var targetHostHint: String = ""
     private var password: String = ""
     @Volatile
@@ -278,7 +283,7 @@ class RemoteClientSession(
                     },
                 )
                 sameAccountAuthToken = outcome.sameAccountAuthToken
-                attachAndStart(outcome.transport)
+                attachAndStart(outcome.transport, outcome.upgradeChannel)
             } catch (e: Exception) {
                 if (!manualDisconnect.get()) {
                     failSession(e.message ?: "通过中继服务连接失败")
@@ -297,6 +302,8 @@ class RemoteClientSession(
         feedbackJob = null
         statsJob?.cancel()
         statsJob = null
+        upgradeJob?.cancel()
+        upgradeJob = null
         fileForwardJob?.cancel()
         fileForwardJob = null
 
@@ -317,6 +324,7 @@ class RemoteClientSession(
         sameAccountAuthToken = ""
         ecdh = null
         pendingKeys = null
+        peerHostCaps = null
         audioEngine.stop()
         opusDecoder.reset()
         h264Decoder.reset()
@@ -549,7 +557,10 @@ class RemoteClientSession(
 
     fun fileBrowser(): RemoteFileController? = fileController
 
-    private fun attachAndStart(transport: ByteTransport) {
+    private fun attachAndStart(
+        transport: ByteTransport,
+        upgradeChannel: Channel<HotUpgradeTransport>? = null,
+    ) {
         val conn = SecureConnection(transport)
         connection = conn
 
@@ -559,6 +570,134 @@ class RemoteClientSession(
         fileController = fc
         fileForwardJob = scope.launch {
             fc.state.collect { _fileBrowserState.value = it }
+        }
+
+        if (upgradeChannel != null) {
+            upgradeJob?.cancel()
+            upgradeJob = scope.launch(Dispatchers.IO) {
+                val upg = runCatching { upgradeChannel.receive() }.getOrNull() ?: return@launch
+                // Wait until primary Relay session completes authentication so authKey is established.
+                var waitedMs = 0L
+                while (isActive && !manualDisconnect.get() && (!authenticated || pendingKeys == null) && waitedMs < 15_000L) {
+                    delay(40)
+                    waitedMs += 40
+                }
+                val keys = pendingKeys
+                val activeConn = connection
+                if (!authenticated || keys == null || activeConn !== conn || !activeConn.isOpen) {
+                    when (upg) {
+                        is HotUpgradeTransport.P2pUdp -> upg.channel.close()
+                        is HotUpgradeTransport.P2pTcp -> runCatching { upg.socket.close() }
+                    }
+                    return@launch
+                }
+
+                when (upg) {
+                    is HotUpgradeTransport.P2pUdp -> {
+                        val res = upg.channel.performClientPathUpgradeHandshake(
+                            scope = scope,
+                            authKey32 = keys.authKey,
+                            epoch = upg.epoch,
+                            sessionToken = upg.sessionToken,
+                            timeoutMs = 3000L,
+                        )
+                        if (res != null && activeConn === connection && activeConn.isOpen) {
+                            val (newKeys, leftover) = res
+                            val newLabel = "${upg.label} · 热升级"
+                            if (activeConn.hotSwapTransport(
+                                    newTransport = upg.channel,
+                                    sendKey32 = newKeys.c2sKey,
+                                    sendSalt4 = newKeys.c2sSalt,
+                                    recvKey32 = newKeys.s2cKey,
+                                    recvSalt4 = newKeys.s2cSalt,
+                                    initialBytes = leftover,
+                                    overrideLabel = newLabel,
+                                )
+                            ) {
+                                val hc = peerHostCaps
+                                val wantFec = hc != null &&
+                                    (hc.encodeCaps and CodecCapBits.UDP_MEDIA_DATAGRAM) != 0 &&
+                                    (hc.flags and CodecCapFlags.ENABLE_UDP_FEC) != 0
+                                activeConn.enableUdpMediaDatagrams(wantFec)
+                                udpFecActive = activeConn.isUdpMediaDatagramsEnabled
+                                activeConn.sendMessage(MsgType.RequestKeyframe)
+                                _uiState.value = _uiState.value.copy(
+                                    statusText = "已热升级直连 ($newLabel)",
+                                    stats = _uiState.value.stats.copy(
+                                        transportLabel = newLabel,
+                                        udpFecActive = udpFecActive,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    is HotUpgradeTransport.P2pTcp -> {
+                        val sock = upg.socket
+                        val swapped = try {
+                            sock.soTimeout = 3000
+                            val myPkt = NyanCrypto.buildPathUpgradePacket(
+                                keys.authKey,
+                                upg.epoch,
+                                isHost = false,
+                                sessionToken = upg.sessionToken,
+                            )
+                            val out = sock.getOutputStream()
+                            out.write(myPkt)
+                            out.flush()
+                            val peerPkt = ByteArray(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN)
+                            DataInputStream(sock.getInputStream()).readFully(peerPkt)
+                            if (NyanCrypto.verifyPathUpgradePacket(
+                                    peerPkt,
+                                    keys.authKey,
+                                    upg.epoch,
+                                    expectPeerIsHost = true,
+                                    sessionToken = upg.sessionToken,
+                                )
+                            ) {
+                                sock.soTimeout = 0
+                                val newKeys = NyanCrypto.derivePathUpgradeKeys(
+                                    keys.authKey,
+                                    upg.epoch,
+                                    upg.sessionToken,
+                                )
+                                val newLabel = "${upg.label} · 热升级"
+                                val tcpTransport = TcpByteTransport(sock, TransportKind.P2pTcp)
+                                if (activeConn === connection && activeConn.isOpen &&
+                                    activeConn.hotSwapTransport(
+                                        newTransport = tcpTransport,
+                                        sendKey32 = newKeys.c2sKey,
+                                        sendSalt4 = newKeys.c2sSalt,
+                                        recvKey32 = newKeys.s2cKey,
+                                        recvSalt4 = newKeys.s2cSalt,
+                                        overrideLabel = newLabel,
+                                    )
+                                ) {
+                                    udpFecActive = false
+                                    activeConn.sendMessage(MsgType.RequestKeyframe)
+                                    _uiState.value = _uiState.value.copy(
+                                        statusText = "已热升级直连 ($newLabel)",
+                                        stats = _uiState.value.stats.copy(
+                                            transportLabel = newLabel,
+                                            udpFecActive = false,
+                                        ),
+                                    )
+                                    true
+                                } else {
+                                    tcpTransport.close()
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!swapped) {
+                            runCatching { sock.close() }
+                        }
+                    }
+                }
+            }
         }
 
         _uiState.value = _uiState.value.copy(
@@ -815,6 +954,7 @@ class RemoteClientSession(
 
     private fun handleCodecCapabilities(payload: ByteArray) {
         val hc = runCatching { ProtocolCodec.deserializeCodecCapabilities(payload) }.getOrNull() ?: return
+        peerHostCaps = hc
         val conn = connection
         val wantFec = conn?.udpChannelOrNull() != null &&
             (hc.encodeCaps and CodecCapBits.UDP_MEDIA_DATAGRAM) != 0 &&

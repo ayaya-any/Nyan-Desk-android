@@ -8,6 +8,7 @@ import com.nyandesk.android.core.ClientHelloMsg
 import com.nyandesk.android.core.CodecCapBits
 import com.nyandesk.android.core.CodecCapFlags
 import com.nyandesk.android.core.CodecCapabilitiesMsg
+import com.nyandesk.android.core.DynamicQualityMode
 import com.nyandesk.android.core.EcdhP256KeyPair
 import com.nyandesk.android.core.EcdsaP256IdentityKeyPair
 import com.nyandesk.android.core.FileTransferAcceptMsg
@@ -891,6 +892,16 @@ class NyanDeskCoreTests {
         assertEquals(
             VideoCodecType.Hevc,
             ProtocolCodec.negotiateVideoCodec(msg.encodeCaps, msg.decodeCaps, VideoCodecType.Av1, autoSelect = false),
+        )
+        // DynamicQualityMode wire flags (default 0 -> Balanced, backward compatible)
+        assertEquals(DynamicQualityMode.Balanced, DynamicQualityMode.fromCapFlags(0))
+        assertEquals(
+            DynamicQualityMode.LatencyFirst,
+            DynamicQualityMode.fromCapFlags(CodecCapFlags.AUTO_SELECT or DynamicQualityMode.LatencyFirst.toCapFlags()),
+        )
+        assertEquals(
+            DynamicQualityMode.Off,
+            DynamicQualityMode.fromCapFlags(CodecCapFlags.AUTO_SELECT or DynamicQualityMode.Off.toCapFlags()),
         )
     }
 

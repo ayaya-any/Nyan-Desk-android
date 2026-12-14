@@ -41,6 +41,7 @@ data class ServiceSettings(
 data class ControlPreferences(
     val preferredCodec: VideoCodecType = VideoCodecType.H264,
     val qualityPreset: QualityPreset = QualityPreset.Balanced,
+    val dynamicQualityMode: DynamicQualityMode = DynamicQualityMode.Balanced,
     val targetFps: Int = 30,
     val audioEnabled: Boolean = true,
     val preferredAudioCodec: AudioCodecType = if (OpusAudioDecoder.isSupported()) AudioCodecType.Opus else AudioCodecType.ImaAdpcm,
@@ -168,6 +169,7 @@ class AppPreferences(context: Context) {
         return ControlPreferences(
             preferredCodec = VideoCodecType.fromCode(prefs.getInt("ctrl_codec", VideoCodecType.H264.code)),
             qualityPreset = QualityPreset.fromCode(prefs.getInt("ctrl_quality", QualityPreset.Balanced.code)),
+            dynamicQualityMode = DynamicQualityMode.fromCode(prefs.getInt("ctrl_dq_mode", DynamicQualityMode.Balanced.code)),
             targetFps = prefs.getInt("ctrl_fps", 30),
             audioEnabled = prefs.getBoolean("ctrl_audio", true),
             preferredAudioCodec = AudioCodecType.fromCode(prefs.getInt("ctrl_audio_codec", defaultAudioCodec)),
@@ -182,6 +184,7 @@ class AppPreferences(context: Context) {
         prefs.edit()
             .putInt("ctrl_codec", c.preferredCodec.code)
             .putInt("ctrl_quality", c.qualityPreset.code)
+            .putInt("ctrl_dq_mode", c.dynamicQualityMode.code)
             .putInt("ctrl_fps", c.targetFps)
             .putBoolean("ctrl_audio", c.audioEnabled)
             .putInt("ctrl_audio_codec", c.preferredAudioCodec.code)

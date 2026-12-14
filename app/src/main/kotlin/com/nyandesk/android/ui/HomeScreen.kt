@@ -97,6 +97,7 @@ import com.nyandesk.android.R
 import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.ConnectionMode
 import com.nyandesk.android.core.ControlPreferences
+import com.nyandesk.android.core.DynamicQualityMode
 import com.nyandesk.android.core.ProtocolConstants
 import com.nyandesk.android.core.QualityPreset
 import com.nyandesk.android.core.RecentConnection
@@ -1212,6 +1213,24 @@ private fun SettingsTab(
                             selected = controlPrefs.preferredCodec == codec,
                             onClick = { onSaveControlPrefs(controlPrefs.copy(preferredCodec = codec)) },
                             label = { Text(codec.label) },
+                        )
+                    }
+                }
+
+                Text(
+                    text = "动态画质调节（弱网自动降画质保延时与帧率）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    DynamicQualityMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = controlPrefs.dynamicQualityMode == mode,
+                            onClick = { onSaveControlPrefs(controlPrefs.copy(dynamicQualityMode = mode)) },
+                            label = { Text(mode.label) },
                         )
                     }
                 }

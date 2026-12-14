@@ -173,6 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveControlPreferences(updated: ControlPreferences) {
         prefs.saveControlPreferences(updated)
         _controlPrefs.value = updated
+        session.setDynamicQualityMode(updated.dynamicQualityMode)
         if (sessionState.value.phase == SessionPhase.Connected) {
             session.updateSessionConfig(updated.toSessionConfig())
         }
@@ -204,6 +205,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ),
         )
         _inSessionScreen.value = true
+        session.setDynamicQualityMode(_controlPrefs.value.dynamicQualityMode)
         session.connectDirect(cleanHost, safePort, password, _controlPrefs.value.toSessionConfig())
     }
 
@@ -228,6 +230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ),
         )
         _inSessionScreen.value = true
+        session.setDynamicQualityMode(_controlPrefs.value.dynamicQualityMode)
         session.connectViaRendezvous(
             rendezvous = rendezvousClient,
             targetDeviceId = digits,

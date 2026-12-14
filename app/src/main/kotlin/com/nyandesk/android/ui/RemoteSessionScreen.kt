@@ -89,6 +89,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.nyandesk.android.core.AudioCodecType
+import com.nyandesk.android.core.DynamicQualityMode
 import com.nyandesk.android.core.MouseAction
 import com.nyandesk.android.core.QualityPreset
 import com.nyandesk.android.core.SpecialKeyAction
@@ -430,8 +431,15 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                         } else {
                             sessionState.stats.codecName
                         }
+                        val scaleBadge = if (sessionState.dynamicQualityMode != DynamicQualityMode.Off &&
+                            sessionState.stats.renderScalePct < 98
+                        ) {
+                            " · 动态${sessionState.stats.renderScalePct}%"
+                        } else {
+                            ""
+                        }
                         Text(
-                            text = "$transportBadge · $codecBadge · ${sessionState.stats.fps}fps · ${sessionState.stats.rttMs}ms · ${
+                            text = "$transportBadge · $codecBadge$scaleBadge · ${sessionState.stats.fps}fps · ${sessionState.stats.rttMs}ms · ${
                                 String.format(Locale.US, "%.1f", sessionState.stats.mbps)
                             }Mbps",
                             style = MaterialTheme.typography.labelSmall,
@@ -684,6 +692,20 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                             selected = controlPrefs.qualityPreset == q,
                             onClick = { viewModel.saveControlPreferences(controlPrefs.copy(qualityPreset = q)) },
                             label = { Text(q.label) },
+                        )
+                    }
+                }
+
+                Text("动态画质调节（弱网保延时与帧率）", style = MaterialTheme.typography.labelLarge)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    DynamicQualityMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = sessionState.dynamicQualityMode == mode,
+                            onClick = { viewModel.saveControlPreferences(controlPrefs.copy(dynamicQualityMode = mode)) },
+                            label = { Text(mode.label) },
                         )
                     }
                 }

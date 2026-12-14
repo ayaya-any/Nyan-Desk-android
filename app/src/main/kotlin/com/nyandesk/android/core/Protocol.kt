@@ -138,6 +138,31 @@ object CodecCapFlags {
     const val PREFER_444: Int = 0x02
     const val ENABLE_HYBRID_STILL: Int = 0x04
     const val ENABLE_UDP_FEC: Int = 0x08
+    const val DQ_MASK: Int = 0x30
+    const val DQ_LATENCY_FIRST: Int = 0x10
+    const val DQ_OFF: Int = 0x20
+}
+
+enum class DynamicQualityMode(val code: Int, val label: String) {
+    Balanced(0, "均衡自适应"),
+    LatencyFirst(1, "低延时优先"),
+    Off(2, "锁定原画");
+
+    fun toCapFlags(): Int = when (this) {
+        Balanced -> 0
+        LatencyFirst -> CodecCapFlags.DQ_LATENCY_FIRST
+        Off -> CodecCapFlags.DQ_OFF
+    }
+
+    companion object {
+        fun fromCode(code: Int): DynamicQualityMode = entries.firstOrNull { it.code == code } ?: Balanced
+
+        fun fromCapFlags(flags: Int): DynamicQualityMode = when (flags and CodecCapFlags.DQ_MASK) {
+            CodecCapFlags.DQ_LATENCY_FIRST -> LatencyFirst
+            CodecCapFlags.DQ_OFF -> Off
+            else -> Balanced
+        }
+    }
 }
 
 /** Optional codec & transport capability exchange (`MsgType.CodecCapabilities = 0x0108`, 12 bytes LE). */

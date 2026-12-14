@@ -10,6 +10,7 @@ import com.nyandesk.android.core.ClientHelloMsg
 import com.nyandesk.android.core.CodecCapBits
 import com.nyandesk.android.core.CodecCapFlags
 import com.nyandesk.android.core.CodecCapabilitiesMsg
+import com.nyandesk.android.core.DynamicQualityMode
 import com.nyandesk.android.core.EcdhP256KeyPair
 import com.nyandesk.android.core.KeyEventMsg
 import com.nyandesk.android.core.MonitorInfo
@@ -71,6 +72,7 @@ data class SessionStats(
     val stillFrameActive: Boolean = false,
     val udpFecActive: Boolean = false,
     val fecRecoveredFrames: Long = 0L,
+    val renderScalePct: Int = 100,
 )
 
 data class SessionUiState(
@@ -86,6 +88,7 @@ data class SessionUiState(
     val config: SessionConfigMsg = SessionConfigMsg(),
     val activeVideoCodec: VideoCodecType = VideoCodecType.H264,
     val autoSelectCodec: Boolean = true,
+    val dynamicQualityMode: DynamicQualityMode = DynamicQualityMode.Balanced,
     val localDecodeCaps: Int = CodecCapBits.TILE_DELTA or CodecCapBits.H264,
     val peerEncodeCaps: Int = 0,
     val stats: SessionStats = SessionStats(),
@@ -171,6 +174,10 @@ class RemoteClientSession(
     @Volatile
     private var autoSelectCodec = true
     @Volatile
+    private var dynamicQualityMode = DynamicQualityMode.Balanced
+    @Volatile
+    private var lastRenderScalePct = 100
+    @Volatile
     private var stillFrameActive = false
     @Volatile
     private var udpFecActive = false
@@ -220,6 +227,7 @@ class RemoteClientSession(
             config = initialConfig,
             activeVideoCodec = initialConfig.preferredCodec,
             autoSelectCodec = autoSelectCodec,
+            dynamicQualityMode = dynamicQualityMode,
             localDecodeCaps = localDecodeCaps,
         )
 
@@ -254,6 +262,7 @@ class RemoteClientSession(
             config = initialConfig,
             activeVideoCodec = initialConfig.preferredCodec,
             autoSelectCodec = autoSelectCodec,
+            dynamicQualityMode = dynamicQualityMode,
             localDecodeCaps = localDecodeCaps,
         )
 
@@ -342,6 +351,16 @@ class RemoteClientSession(
         }
     }
 
+    fun setDynamicQualityMode(mode: DynamicQualityMode) {
+        dynamicQualityMode = mode
+        _uiState.value = _uiState.value.copy(dynamicQualityMode = mode)
+        if (authenticated) {
+            scope.launch {
+                connection?.let { sendCodecCapabilities(it) }
+            }
+        }
+    }
+
     fun updateSessionConfig(newCfg: SessionConfigMsg) {
         val codecChanged = newCfg.preferredCodec != config.preferredCodec
         config = newCfg
@@ -367,7 +386,9 @@ class RemoteClientSession(
     }
 
     private fun buildLocalCapabilitiesMsg(): CodecCapabilitiesMsg {
-        var flags = CodecCapFlags.ENABLE_HYBRID_STILL or CodecCapFlags.ENABLE_UDP_FEC
+        var flags = CodecCapFlags.ENABLE_HYBRID_STILL or
+            CodecCapFlags.ENABLE_UDP_FEC or
+            dynamicQualityMode.toCapFlags()
         if (autoSelectCodec) {
             flags = flags or CodecCapFlags.AUTO_SELECT
         }
@@ -821,6 +842,16 @@ class RemoteClientSession(
         lastVideoW = vf.width
         lastVideoH = vf.height
         lastCodecName = vf.codec.label
+        val nativeW = _uiState.value.monitors
+            .firstOrNull { it.index == _uiState.value.activeMonitor }
+            ?.width
+            ?: _uiState.value.monitors.firstOrNull()?.width
+            ?: 0
+        lastRenderScalePct = if (nativeW >= 320 && vf.width > 0) {
+            ((vf.width * 100 + nativeW / 2) / nativeW).coerceIn(35, 100)
+        } else {
+            100
+        }
 
         if (_uiState.value.activeVideoCodec != vf.codec) {
             _uiState.value = _uiState.value.copy(activeVideoCodec = vf.codec)
@@ -959,6 +990,7 @@ class RemoteClientSession(
                         stillFrameActive = stillFrameActive,
                         udpFecActive = udpFecActive,
                         fecRecoveredFrames = conn.fecRecoveredRxFrames,
+                        renderScalePct = lastRenderScalePct,
                     ),
                 )
             }

@@ -98,6 +98,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val sessionState: StateFlow<SessionUiState> = session.uiState
     val tileBitmap: StateFlow<Bitmap?> = session.tileBitmap
+    val stillOverlayBitmap: StateFlow<Bitmap?> = session.stillOverlayBitmap
     val fileBrowserState: StateFlow<RemoteBrowserState> = session.fileBrowserState
 
     init {

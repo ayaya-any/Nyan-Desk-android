@@ -107,6 +107,7 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
     val activity = context as? Activity
     val sessionState by viewModel.sessionState.collectAsState()
     val tileBitmap by viewModel.tileBitmap.collectAsState()
+    val stillOverlayBitmap by viewModel.stillOverlayBitmap.collectAsState()
     val controlPrefs by viewModel.controlPrefs.collectAsState()
     val fileBrowserState by viewModel.fileBrowserState.collectAsState()
 
@@ -326,7 +327,7 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                             translationY = panOffset.y
                         },
                 ) {
-                    if (sessionState.activeVideoCodec == VideoCodecType.H264) {
+                    if (sessionState.activeVideoCodec.isHardwareStream) {
                         AndroidView(
                             factory = { ctx ->
                                 SurfaceView(ctx).apply {
@@ -349,6 +350,15 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
+                        // Stage 2: Crisp 4:4:4 still-frame overlay directly over SurfaceView (zero flicker)
+                        stillOverlayBitmap?.let { stillBmp ->
+                            Image(
+                                bitmap = stillBmp.asImageBitmap(),
+                                contentDescription = "高清静止画面",
+                                contentScale = ContentScale.FillBounds,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     } else {
                         tileBitmap?.let { bmp ->
                             Image(
@@ -410,8 +420,18 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                         )
+                        val transportBadge = if (sessionState.stats.udpFecActive) {
+                            "${sessionState.stats.transportLabel}+FEC"
+                        } else {
+                            sessionState.stats.transportLabel
+                        }
+                        val codecBadge = if (sessionState.stats.stillFrameActive) {
+                            "${sessionState.stats.codecName}+4:4:4"
+                        } else {
+                            sessionState.stats.codecName
+                        }
                         Text(
-                            text = "${sessionState.stats.transportLabel} · ${sessionState.stats.fps}fps · ${sessionState.stats.rttMs}ms · ${
+                            text = "$transportBadge · $codecBadge · ${sessionState.stats.fps}fps · ${sessionState.stats.rttMs}ms · ${
                                 String.format(Locale.US, "%.1f", sessionState.stats.mbps)
                             }Mbps",
                             style = MaterialTheme.typography.labelSmall,
@@ -634,14 +654,27 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                 }
 
                 Text("视频编码", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    VideoCodecType.entries.forEach { codec ->
-                        FilterChip(
-                            selected = controlPrefs.preferredCodec == codec,
-                            onClick = { viewModel.saveControlPreferences(controlPrefs.copy(preferredCodec = codec)) },
-                            label = { Text(codec.label) },
-                        )
-                    }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = sessionState.autoSelectCodec,
+                        onClick = { viewModel.session.setAutoSelectCodec(true) },
+                        label = { Text("自动最优") },
+                    )
+                    VideoCodecType.entries
+                        .filter { (sessionState.localDecodeCaps and it.capBit) != 0 }
+                        .forEach { codec ->
+                            FilterChip(
+                                selected = !sessionState.autoSelectCodec && controlPrefs.preferredCodec == codec,
+                                onClick = {
+                                    viewModel.session.setAutoSelectCodec(false)
+                                    viewModel.saveControlPreferences(controlPrefs.copy(preferredCodec = codec))
+                                },
+                                label = { Text(codec.label) },
+                            )
+                        }
                 }
 
                 Text("画质档位", style = MaterialTheme.typography.labelLarge)

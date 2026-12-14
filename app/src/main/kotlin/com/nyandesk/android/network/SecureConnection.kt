@@ -52,6 +52,13 @@ class SecureConnection(
     private val bytesSent = AtomicLong(0L)
     private val bytesReceived = AtomicLong(0L)
     private val queuedBytes = AtomicLong(0L)
+    private val fecRecoveredRx = AtomicLong(0L)
+
+    @Volatile
+    private var udpMediaDatagramsEnabled = false
+    private val mediaReassemblerLock = Any()
+    private val mediaReassembler = MediaDatagramReassembler()
+    private var lastMediaAckSentMs = 0L
 
     val transportLabel: String get() = transport.transportKind.label
     val transportKind: TransportKind get() = transport.transportKind
@@ -60,7 +67,13 @@ class SecureConnection(
     val isOpen: Boolean get() = transport.isOpen
     val totalBytesSent: Long get() = bytesSent.get()
     val totalBytesReceived: Long get() = bytesReceived.get()
+    val fecRecoveredRxFrames: Long get() = fecRecoveredRx.get()
+    val isUdpMediaDatagramsEnabled: Boolean get() = udpMediaDatagramsEnabled && transport is ReliableUdpChannel
     val pendingBytesToWrite: Long get() = transport.pendingBytesToWrite + queuedBytes.get()
+
+    fun enableUdpMediaDatagrams(enabled: Boolean) {
+        udpMediaDatagramsEnabled = enabled && transport is ReliableUdpChannel
+    }
 
     /** Exposes queued audio/video + transport bytes excluding Bulk file transfers. */
     val mediaBacklogBytes: Long
@@ -275,6 +288,9 @@ class SecureConnection(
         onError: (String) -> Unit,
     ) {
         activeScope = scope
+        (transport as? ReliableUdpChannel)?.setMediaDatagramCallback { dgram ->
+            processIncomingMediaDatagram(dgram, onMessage)
+        }
         transport.startReading(
             scope = scope,
             onData = { chunk -> processIncomingBytes(chunk, onMessage, onError) },
@@ -283,9 +299,59 @@ class SecureConnection(
         )
     }
 
+    private fun processIncomingMediaDatagram(
+        dgram: IncomingMediaDatagram,
+        onMessage: (MsgType, ByteArray) -> Unit,
+    ) {
+        if (!encrypted) return
+        val cipher = recvCipher ?: return
+        bytesReceived.addAndGet((ReliableUdpChannel.HEADER_SIZE + dgram.payload.size).toLong())
+
+        val assembled: ReassembledMediaFrame?
+        val ackStats: MediaDatagramStats?
+        synchronized(mediaReassemblerLock) {
+            assembled = mediaReassembler.ingestShard(
+                cipher = cipher,
+                mediaPktSeq = dgram.mediaPktSeq,
+                mediaFrameId = dgram.mediaFrameId,
+                headerMeta = dgram.headerMeta,
+                payload = dgram.payload,
+            )
+            val now = System.currentTimeMillis()
+            ackStats = if (now - lastMediaAckSentMs >= 100L) {
+                lastMediaAckSentMs = now
+                mediaReassembler.takeAckStats()
+            } else {
+                null
+            }
+        }
+
+        if (ackStats != null && (ackStats.receivedDatagramsDelta > 0L || ackStats.lostDatagramsDelta > 0L)) {
+            (transport as? ReliableUdpChannel)?.sendMediaAck(
+                highestCompletedFrameId = ackStats.highestCompletedFrameId,
+                rxDelta = ackStats.receivedDatagramsDelta,
+                lostDelta = ackStats.lostDatagramsDelta,
+                fecRecoveredDelta = ackStats.fecRecoveredFramesDelta,
+            )
+        }
+
+        if (assembled != null) {
+            if (assembled.fecRecovered) {
+                fecRecoveredRx.incrementAndGet()
+            }
+            if (isOpen) {
+                onMessage(assembled.msgType, assembled.payload)
+            }
+        }
+    }
+
     fun close() {
         retryJob?.cancel()
         retryJob = null
+        (transport as? ReliableUdpChannel)?.setMediaDatagramCallback(null)
+        synchronized(mediaReassemblerLock) {
+            mediaReassembler.reset()
+        }
         synchronized(queueLock) {
             queues.forEach { it.clear() }
             tierBytes.fill(0L)

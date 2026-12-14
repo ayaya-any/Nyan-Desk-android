@@ -5,6 +5,9 @@ import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.AudioFrameMsg
 import com.nyandesk.android.core.AuthResultMsg
 import com.nyandesk.android.core.ClientHelloMsg
+import com.nyandesk.android.core.CodecCapBits
+import com.nyandesk.android.core.CodecCapFlags
+import com.nyandesk.android.core.CodecCapabilitiesMsg
 import com.nyandesk.android.core.EcdhP256KeyPair
 import com.nyandesk.android.core.EcdsaP256IdentityKeyPair
 import com.nyandesk.android.core.FileTransferAcceptMsg
@@ -30,11 +33,14 @@ import com.nyandesk.android.core.SessionConfigMsg
 import com.nyandesk.android.core.SessionPermissions
 import com.nyandesk.android.core.VideoCodecType
 import com.nyandesk.android.core.VideoFrameMsg
+import com.nyandesk.android.media.H264HardwareDecoder
 import com.nyandesk.android.media.ImaAdpcmStereoDecoder
 import com.nyandesk.android.media.OpusAudioDecoder
 import com.nyandesk.android.media.TileDeltaDecoder
 import com.nyandesk.android.network.ByteTransport
+import com.nyandesk.android.network.FecCodec
 import com.nyandesk.android.network.LanDiscovery
+import com.nyandesk.android.network.MediaDatagramReassembler
 import com.nyandesk.android.network.ReliableUdpChannel
 import com.nyandesk.android.network.RendezvousClient
 import com.nyandesk.android.network.SecureConnection
@@ -53,6 +59,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -849,5 +856,131 @@ class NyanDeskCoreTests {
         val deliveredVf = ProtocolCodec.deserializeVideoFrame(sent[2].second)
         assertEquals(2L, deliveredVf.frameId)
         assertTrue(deliveredVf.isKeyFrame)
+    }
+
+    @Test
+    fun codecCapabilitiesWireFormatAndNegotiation() {
+        val msg = CodecCapabilitiesMsg(
+            encodeCaps = CodecCapBits.TILE_DELTA or CodecCapBits.H264 or CodecCapBits.HEVC or CodecCapBits.AV1 or CodecCapBits.HYBRID_STILL or CodecCapBits.UDP_MEDIA_DATAGRAM,
+            decodeCaps = CodecCapBits.TILE_DELTA or CodecCapBits.H264 or CodecCapBits.HEVC or CodecCapBits.HYBRID_STILL,
+            maxWidth = 3840,
+            maxHeight = 2160,
+            maxFps = 60,
+            flags = CodecCapFlags.AUTO_SELECT or CodecCapFlags.ENABLE_HYBRID_STILL or CodecCapFlags.ENABLE_UDP_FEC,
+            reserved = 0,
+        )
+        val wire = ProtocolCodec.serializeCodecCapabilities(msg)
+        assertEquals(12, wire.size)
+        val parsed = ProtocolCodec.deserializeCodecCapabilities(wire)
+        assertEquals(msg, parsed)
+
+        assertEquals(PacketPriority.Critical, PacketPriority.forMsgType(MsgType.CodecCapabilities))
+        assertEquals(PacketPriority.Video, PacketPriority.forMsgType(MsgType.StillFrame))
+
+        // Auto-select picks AV1 > HEVC > H.264 > TileDelta
+        assertEquals(
+            VideoCodecType.Hevc,
+            ProtocolCodec.negotiateVideoCodec(msg.encodeCaps, msg.decodeCaps, VideoCodecType.H264, autoSelect = true),
+        )
+        // Explicit user choice honored when mutually supported
+        assertEquals(
+            VideoCodecType.H264,
+            ProtocolCodec.negotiateVideoCodec(msg.encodeCaps, msg.decodeCaps, VideoCodecType.H264, autoSelect = false),
+        )
+        // Unsupported requested codec falls back gracefully
+        assertEquals(
+            VideoCodecType.Hevc,
+            ProtocolCodec.negotiateVideoCodec(msg.encodeCaps, msg.decodeCaps, VideoCodecType.Av1, autoSelect = false),
+        )
+    }
+
+    @Test
+    fun hevcAndAv1KeyframeDetection() {
+        val hevcIdr = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF.toByte()) // NAL type 19 (IDR_W_RADL)
+        val hevcTrail = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00) // NAL type 1 (TRAIL_R)
+        assertTrue(H264HardwareDecoder.containsKeyFrame(VideoCodecType.Hevc, hevcIdr))
+        assertFalse(H264HardwareDecoder.containsKeyFrame(VideoCodecType.Hevc, hevcTrail))
+
+        // AV1 Temporal Delimiter (0x12, 0x00) + Sequence Header (0x0A, 0x02, 0xAA, 0xBB)
+        val av1Key = byteArrayOf(0x12, 0x00, 0x0A, 0x02, 0xAA.toByte(), 0xBB.toByte())
+        val av1Delta = byteArrayOf(0x12, 0x00, 0x32, 0x02, 0x11, 0x22)
+        assertTrue(H264HardwareDecoder.containsKeyFrame(VideoCodecType.Av1, av1Key))
+        assertFalse(H264HardwareDecoder.containsKeyFrame(VideoCodecType.Av1, av1Delta))
+    }
+
+    @Test
+    fun cauchyRsFecRecoversArbitraryMultiPacketLosses() {
+        val payload = ByteArray(8_321) { i -> ((i * 73 + 19) and 0xFF).toByte() }
+        val encoded = FecCodec.encodeFrame(payload, parityShards = 3)!!
+        assertEquals(8, encoded.dataShards)
+        assertEquals(3, encoded.parityShards)
+        assertEquals(11, encoded.shards.size)
+
+        // Drop 3 arbitrary data shards (0, 3, 7) and reconstruct purely from remaining 5 data + 3 parity shards
+        val received = Array<ByteArray?>(encoded.shards.size) { idx ->
+            if (idx == 0 || idx == 3 || idx == 7) null else encoded.shards[idx]
+        }
+        val decoded = FecCodec.decodeFrame(
+            dataShards = encoded.dataShards,
+            parityShards = encoded.parityShards,
+            origLen = payload.size,
+            received = received,
+        )!!
+        assertTrue(decoded.usedFec)
+        assertArrayEquals(payload, decoded.payload)
+    }
+
+    @Test
+    fun encryptedMediaDatagramReassemblerZeroHolRecovery() {
+        val key = ByteArray(32) { (it * 7 + 3).toByte() }
+        val salt = byteArrayOf(0x11, 0x22, 0x33, 0x44)
+        val sendCipher = Aes256GcmCipher(key, salt)
+        val recvCipher = Aes256GcmCipher(key, salt)
+        val reassembler = MediaDatagramReassembler()
+
+        val frame2Payload = ByteArray(4_200) { ((it * 31) and 0xFF).toByte() }
+        val fec2 = FecCodec.encodeFrame(frame2Payload, parityShards = 2)!!
+        var pktSeq = 100L
+        var recovered: com.nyandesk.android.network.ReassembledMediaFrame? = null
+        // Drop shard 0 and shard 2 of frame 2; parity shards 4 and 5 must recover it cleanly!
+        for ((idx, shard) in fec2.shards.withIndex()) {
+            val curSeq = pktSeq++
+            if (idx == 0 || idx == 2) continue
+            val aad = FecCodec.buildMediaShardAad(
+                msgTypeCode = MsgType.VideoFrame.code,
+                mediaFrameId = 2L,
+                mediaPktSeq = curSeq,
+                shardIdx = idx,
+                dataShards = fec2.dataShards,
+            )
+            val nonceSeq = FecCodec.MEDIA_NONCE_HIGH_BIT or (curSeq and 0xFFFF_FFFFL)
+            val ct = sendCipher.encrypt(nonceSeq, aad, shard)
+            val wire = ByteArray(FecCodec.MEDIA_DATAGRAM_META_SIZE + ct.size)
+            wire[0] = fec2.parityShards.toByte()
+            wire[1] = ((frame2Payload.size ushr 24) and 0xFF).toByte()
+            wire[2] = ((frame2Payload.size ushr 16) and 0xFF).toByte()
+            wire[3] = ((frame2Payload.size ushr 8) and 0xFF).toByte()
+            wire[4] = (frame2Payload.size and 0xFF).toByte()
+            System.arraycopy(ct, 0, wire, FecCodec.MEDIA_DATAGRAM_META_SIZE, ct.size)
+            val meta = FecCodec.packMediaHeaderMeta(MsgType.VideoFrame.code, idx, fec2.dataShards)
+            val res = reassembler.ingestShard(recvCipher, curSeq, 2L, meta, wire)
+            if (res != null) recovered = res
+        }
+
+        assertNotNull(recovered)
+        assertEquals(MsgType.VideoFrame, recovered!!.msgType)
+        assertTrue(recovered.fecRecovered)
+        assertArrayEquals(frame2Payload, recovered.payload)
+
+        // Late shard from older video frame 1 must be dropped immediately (Zero-HoL!)
+        val latePayload = ByteArray(64) { 0x5A }
+        val lateAad = FecCodec.buildMediaShardAad(MsgType.VideoFrame.code, 1L, 50L, 0, 1)
+        val lateCt = sendCipher.encrypt(FecCodec.MEDIA_NONCE_HIGH_BIT or 50L, lateAad, latePayload)
+        val lateWire = ByteArray(FecCodec.MEDIA_DATAGRAM_META_SIZE + lateCt.size)
+        lateWire[0] = 0
+        lateWire[4] = latePayload.size.toByte()
+        System.arraycopy(lateCt, 0, lateWire, FecCodec.MEDIA_DATAGRAM_META_SIZE, lateCt.size)
+        val lateMeta = FecCodec.packMediaHeaderMeta(MsgType.VideoFrame.code, 0, 1)
+        assertNull(reassembler.ingestShard(recvCipher, 50L, 1L, lateMeta, lateWire))
     }
 }

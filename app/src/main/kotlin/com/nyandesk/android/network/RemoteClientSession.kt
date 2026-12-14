@@ -7,6 +7,9 @@ import android.graphics.Bitmap
 import android.view.Surface
 import com.nyandesk.android.core.AudioCodecType
 import com.nyandesk.android.core.ClientHelloMsg
+import com.nyandesk.android.core.CodecCapBits
+import com.nyandesk.android.core.CodecCapFlags
+import com.nyandesk.android.core.CodecCapabilitiesMsg
 import com.nyandesk.android.core.EcdhP256KeyPair
 import com.nyandesk.android.core.KeyEventMsg
 import com.nyandesk.android.core.MonitorInfo
@@ -65,6 +68,9 @@ data class SessionStats(
     val transportLabel: String = "",
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val stillFrameActive: Boolean = false,
+    val udpFecActive: Boolean = false,
+    val fecRecoveredFrames: Long = 0L,
 )
 
 data class SessionUiState(
@@ -79,6 +85,9 @@ data class SessionUiState(
     val activeMonitor: Int = 0,
     val config: SessionConfigMsg = SessionConfigMsg(),
     val activeVideoCodec: VideoCodecType = VideoCodecType.H264,
+    val autoSelectCodec: Boolean = true,
+    val localDecodeCaps: Int = CodecCapBits.TILE_DELTA or CodecCapBits.H264,
+    val peerEncodeCaps: Int = 0,
     val stats: SessionStats = SessionStats(),
     val audioMuted: Boolean = false,
 )
@@ -98,11 +107,16 @@ class RemoteClientSession(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _uiState = MutableStateFlow(SessionUiState())
+    private val localDecodeCaps: Int = H264HardwareDecoder.probeDecodeCaps()
+
+    private val _uiState = MutableStateFlow(SessionUiState(localDecodeCaps = localDecodeCaps))
     val uiState: StateFlow<SessionUiState> = _uiState.asStateFlow()
 
     private val _tileBitmap = MutableStateFlow<Bitmap?>(null)
     val tileBitmap: StateFlow<Bitmap?> = _tileBitmap.asStateFlow()
+
+    private val _stillOverlayBitmap = MutableStateFlow<Bitmap?>(null)
+    val stillOverlayBitmap: StateFlow<Bitmap?> = _stillOverlayBitmap.asStateFlow()
 
     private val _fileBrowserState = MutableStateFlow(RemoteBrowserState())
     val fileBrowserState: StateFlow<RemoteBrowserState> = _fileBrowserState.asStateFlow()
@@ -154,6 +168,12 @@ class RemoteClientSession(
     private var lastAudioCodecName = ""
     @Volatile
     private var lastClipboardHash = ByteArray(0)
+    @Volatile
+    private var autoSelectCodec = true
+    @Volatile
+    private var stillFrameActive = false
+    @Volatile
+    private var udpFecActive = false
 
     private val tileDecoder = TileDeltaDecoder()
     private val audioEngine = AudioPlaybackEngine()
@@ -161,10 +181,18 @@ class RemoteClientSession(
     private val h264Decoder = H264HardwareDecoder(
         onNeedKeyframe = { requestKeyframe() },
         onHardwareFailure = { reason ->
-            if (authenticated && config.preferredCodec == VideoCodecType.H264) {
-                updateSessionConfig(config.copy(preferredCodec = VideoCodecType.TileDelta))
+            if (authenticated) {
+                val active = _uiState.value.activeVideoCodec
+                val nextCodec = when (active) {
+                    VideoCodecType.Av1 -> VideoCodecType.Hevc
+                    VideoCodecType.Hevc -> VideoCodecType.H264
+                    else -> VideoCodecType.TileDelta
+                }
+                autoSelectCodec = false
+                updateSessionConfig(config.copy(preferredCodec = nextCodec))
                 _uiState.value = _uiState.value.copy(
-                    statusText = "H.264 硬解不可用($reason)，已自动切换 Tile-Delta",
+                    autoSelectCodec = false,
+                    statusText = "${active.label} 硬解不可用($reason)，已自动回退至 ${nextCodec.label}",
                 )
             }
         },
@@ -191,6 +219,8 @@ class RemoteClientSession(
             statusText = "正在直连 ${ReliableUdpChannel.formatEndpoint(host, port)} ...",
             config = initialConfig,
             activeVideoCodec = initialConfig.preferredCodec,
+            autoSelectCodec = autoSelectCodec,
+            localDecodeCaps = localDecodeCaps,
         )
 
         connectJob = scope.launch {
@@ -223,6 +253,8 @@ class RemoteClientSession(
             statusText = "正在通过中继服务查找设备 $targetDeviceId ...",
             config = initialConfig,
             activeVideoCodec = initialConfig.preferredCodec,
+            autoSelectCodec = autoSelectCodec,
+            localDecodeCaps = localDecodeCaps,
         )
 
         connectJob = scope.launch {
@@ -281,6 +313,9 @@ class RemoteClientSession(
         h264Decoder.reset()
         tileDecoder.reset()
         _tileBitmap.value = null
+        _stillOverlayBitmap.value = null
+        stillFrameActive = false
+        udpFecActive = false
 
         if (!silent) {
             _uiState.value = _uiState.value.copy(
@@ -297,17 +332,61 @@ class RemoteClientSession(
         scope.cancel()
     }
 
+    fun setAutoSelectCodec(auto: Boolean) {
+        autoSelectCodec = auto
+        _uiState.value = _uiState.value.copy(autoSelectCodec = auto)
+        if (authenticated) {
+            scope.launch {
+                connection?.let { sendCodecCapabilities(it) }
+            }
+        }
+    }
+
     fun updateSessionConfig(newCfg: SessionConfigMsg) {
+        val codecChanged = newCfg.preferredCodec != config.preferredCodec
         config = newCfg
+        if (codecChanged) {
+            autoSelectCodec = false
+        }
         if (!newCfg.audioEnabled) {
             audioEngine.stop()
         }
-        _uiState.value = _uiState.value.copy(config = newCfg)
+        _uiState.value = _uiState.value.copy(
+            config = newCfg,
+            autoSelectCodec = autoSelectCodec,
+        )
         if (authenticated) {
             scope.launch {
-                connection?.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(newCfg))
+                val conn = connection ?: return@launch
+                if (codecChanged) {
+                    sendCodecCapabilities(conn)
+                }
+                conn.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(newCfg))
             }
         }
+    }
+
+    private fun buildLocalCapabilitiesMsg(): CodecCapabilitiesMsg {
+        var flags = CodecCapFlags.ENABLE_HYBRID_STILL or CodecCapFlags.ENABLE_UDP_FEC
+        if (autoSelectCodec) {
+            flags = flags or CodecCapFlags.AUTO_SELECT
+        }
+        return CodecCapabilitiesMsg(
+            encodeCaps = CodecCapBits.TILE_DELTA,
+            decodeCaps = localDecodeCaps,
+            maxWidth = 3840,
+            maxHeight = 2160,
+            maxFps = 60,
+            flags = flags,
+            reserved = 0,
+        )
+    }
+
+    private fun sendCodecCapabilities(conn: SecureConnection) {
+        conn.sendMessage(
+            MsgType.CodecCapabilities,
+            ProtocolCodec.serializeCodecCapabilities(buildLocalCapabilitiesMsg()),
+        )
     }
 
     fun setAudioMuted(muted: Boolean) {
@@ -509,7 +588,11 @@ class RemoteClientSession(
 
             MsgType.VideoFrame -> handleVideoFrame(payload)
 
+            MsgType.StillFrame -> handleStillFrame(payload)
+
             MsgType.AudioFrame -> handleAudioFrame(payload)
+
+            MsgType.CodecCapabilities -> handleCodecCapabilities(payload)
 
             MsgType.MonitorList -> {
                 val (mons, active) = runCatching { ProtocolCodec.deserializeMonitorList(payload) }.getOrNull() ?: return
@@ -703,8 +786,32 @@ class RemoteClientSession(
             activeMonitor = res.activeMonitor,
         )
 
+        sendCodecCapabilities(conn)
         conn.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(config))
         startBackgroundTimers()
+    }
+
+    private fun handleCodecCapabilities(payload: ByteArray) {
+        val hc = runCatching { ProtocolCodec.deserializeCodecCapabilities(payload) }.getOrNull() ?: return
+        val conn = connection
+        val wantFec = conn?.udpChannelOrNull() != null &&
+            (hc.encodeCaps and CodecCapBits.UDP_MEDIA_DATAGRAM) != 0 &&
+            (hc.flags and CodecCapFlags.ENABLE_UDP_FEC) != 0
+        conn?.enableUdpMediaDatagrams(wantFec)
+        udpFecActive = wantFec
+        _uiState.value = _uiState.value.copy(peerEncodeCaps = hc.encodeCaps)
+    }
+
+    private fun handleStillFrame(payload: ByteArray) {
+        val vf = runCatching { ProtocolCodec.deserializeVideoFrame(payload) }.getOrNull() ?: return
+        lastReceivedFrameId = vf.frameId
+        lastFrameTimestampMs = vf.timestampMs
+        val bmp = tileDecoder.decode(vf) ?: return
+        // Overlay crisp 4:4:4 still-frame bitmap directly over SurfaceView (zero SurfaceView teardown flicker!)
+        stillFrameActive = true
+        _stillOverlayBitmap.value = bmp
+        framesThisSecond.incrementAndGet()
+        framesInFeedbackWindow.incrementAndGet()
     }
 
     private fun handleVideoFrame(payload: ByteArray) {
@@ -719,21 +826,24 @@ class RemoteClientSession(
             _uiState.value = _uiState.value.copy(activeVideoCodec = vf.codec)
         }
 
-        when (vf.codec) {
-            VideoCodecType.H264 -> {
-                if (h264Decoder.decode(vf)) {
-                    framesThisSecond.incrementAndGet()
-                    framesInFeedbackWindow.incrementAndGet()
-                }
+        if (vf.codec.isHardwareStream) {
+            // Clear still-frame overlay immediately when motion video resumes
+            if (stillFrameActive) {
+                stillFrameActive = false
+                _stillOverlayBitmap.value = null
             }
-
-            VideoCodecType.TileDelta -> {
-                val bmp = tileDecoder.decode(vf)
-                if (bmp != null) {
-                    framesThisSecond.incrementAndGet()
-                    framesInFeedbackWindow.incrementAndGet()
-                    _tileBitmap.value = bmp
-                }
+            if (h264Decoder.decode(vf)) {
+                framesThisSecond.incrementAndGet()
+                framesInFeedbackWindow.incrementAndGet()
+            }
+        } else {
+            val bmp = tileDecoder.decode(vf)
+            if (bmp != null) {
+                stillFrameActive = false
+                _stillOverlayBitmap.value = null
+                framesThisSecond.incrementAndGet()
+                framesInFeedbackWindow.incrementAndGet()
+                _tileBitmap.value = bmp
             }
         }
     }
@@ -796,7 +906,7 @@ class RemoteClientSession(
 
                 val udpRtt = conn.udpChannelOrNull()?.estimatedRttMs ?: 0
                 val rtt = if (lastRttMs > 0) lastRttMs else udpRtt
-                val decodeMs = if (_uiState.value.activeVideoCodec == VideoCodecType.H264) {
+                val decodeMs = if (_uiState.value.activeVideoCodec.isHardwareStream) {
                     h264Decoder.averageDecodeTimeMs
                 } else {
                     tileDecoder.averageDecodeTimeMs
@@ -846,6 +956,9 @@ class RemoteClientSession(
                         transportLabel = conn.transportLabel,
                         videoWidth = lastVideoW,
                         videoHeight = lastVideoH,
+                        stillFrameActive = stillFrameActive,
+                        udpFecActive = udpFecActive,
+                        fecRecoveredFrames = conn.fecRecoveredRxFrames,
                     ),
                 )
             }

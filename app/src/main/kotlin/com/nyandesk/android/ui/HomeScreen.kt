@@ -3,6 +3,7 @@ package com.nyandesk.android.ui
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1202,12 +1203,15 @@ private fun SettingsTab(
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("画面解码与操控偏好", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     VideoCodecType.entries.forEach { codec ->
                         FilterChip(
                             selected = controlPrefs.preferredCodec == codec,
                             onClick = { onSaveControlPrefs(controlPrefs.copy(preferredCodec = codec)) },
-                            label = { Text(if (codec == VideoCodecType.H264) "H.264 硬件解码" else "Tile-Delta 兼容") },
+                            label = { Text(codec.label) },
                         )
                     }
                 }

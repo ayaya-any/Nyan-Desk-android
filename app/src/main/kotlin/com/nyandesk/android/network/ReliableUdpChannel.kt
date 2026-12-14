@@ -29,6 +29,14 @@ data class UdpEndpoint(
     val port: Int,
 )
 
+data class IncomingMediaDatagram(
+    val flags: Int,
+    val mediaPktSeq: Long,
+    val mediaFrameId: Long,
+    val headerMeta: Long,
+    val payload: ByteArray,
+)
+
 /**
  * NAT-punched P2P reliable ordered byte stream over UDP, wire-compatible with
  * `Nyan-Desk-Core/crates/nyan-transport/src/reliable_udp.rs`.
@@ -67,6 +75,8 @@ class ReliableUdpChannel(
         const val PKT_ACK = 4
         const val PKT_KEEP_ALIVE = 5
         const val PKT_CLOSE = 6
+        const val PKT_MEDIA_DATAGRAM = 7
+        const val PKT_MEDIA_ACK = 8
 
         fun formatEndpoint(ip: String, port: Int): String {
             val clean = ip.trim().substringBefore('%')
@@ -225,7 +235,11 @@ class ReliableUdpChannel(
     @Volatile
     private var dataCallback: ((ByteArray) -> Unit)? = null
     @Volatile
+    private var mediaDatagramCallback: ((IncomingMediaDatagram) -> Unit)? = null
+    @Volatile
     private var closedCallback: (() -> Unit)? = null
+
+    private val fecRecoveredFramesAtomic = AtomicLong(0L)
 
     private var recvJob: Job? = null
     private var arqJob: Job? = null
@@ -242,6 +256,42 @@ class ReliableUdpChannel(
     val estimatedMinRttMs: Int get() = minRttAtomic.get()
     val currentCwnd: Int get() = cwndAtomic.get()
     val estimatedBandwidthBps: Long get() = estimatedBwBpsAtomic.get()
+    val fecRecoveredFrames: Long get() = fecRecoveredFramesAtomic.get()
+
+    fun setMediaDatagramCallback(callback: ((IncomingMediaDatagram) -> Unit)?) {
+        mediaDatagramCallback = callback
+    }
+
+    /** Sends a zero-HoL `PKT_MEDIA_DATAGRAM` directly over the NAT-punched socket without ARQ blocking. */
+    fun sendMediaDatagram(
+        mediaPktSeq: Long,
+        mediaFrameId: Long,
+        headerMeta: Long,
+        payload: ByteArray,
+    ): Boolean {
+        val addr = remoteAddr ?: return false
+        val port = remotePort
+        if (!isOpen || port <= 0) return false
+        val pkt = buildPacket(PKT_MEDIA_DATAGRAM, mediaPktSeq, mediaFrameId, headerMeta, payload)
+        sendRaw(pkt, addr, port)
+        return true
+    }
+
+    /** Sends lightweight `PKT_MEDIA_ACK` reporting datagram reception, loss, and FEC recovery counts. */
+    fun sendMediaAck(
+        highestCompletedFrameId: Long,
+        rxDelta: Long,
+        lostDelta: Long,
+        fecRecoveredDelta: Long,
+    ) {
+        val addr = remoteAddr ?: return
+        val port = remotePort
+        if (!isOpen || port <= 0) return
+        val payload = ByteArray(4)
+        writeUInt32BE(payload, 0, fecRecoveredDelta)
+        val pkt = buildPacket(PKT_MEDIA_ACK, highestCompletedFrameId, rxDelta, lostDelta, payload)
+        sendRaw(pkt, addr, port)
+    }
 
     suspend fun punch(
         scope: CoroutineScope,
@@ -377,6 +427,7 @@ class ReliableUdpChannel(
                 if (readUInt16BE(buf, 0) != MAGIC) continue
 
                 val pktType = buf[2].toInt() and 0xFF
+                val pktFlags = buf[3].toInt() and 0xFF
                 val seq = readUInt32BE(buf, 4)
                 val ack = readUInt32BE(buf, 8)
                 val sack = readUInt32BE(buf, 12)
@@ -431,6 +482,27 @@ class ReliableUdpChannel(
 
                     PKT_ACK, PKT_KEEP_ALIVE -> synchronized(stateLock) {
                         handleAckInfoLocked(ack, sack)
+                    }
+
+                    PKT_MEDIA_DATAGRAM -> {
+                        mediaDatagramCallback?.invoke(
+                            IncomingMediaDatagram(
+                                flags = pktFlags,
+                                mediaPktSeq = seq,
+                                mediaFrameId = ack,
+                                headerMeta = sack,
+                                payload = payload,
+                            ),
+                        )
+                    }
+
+                    PKT_MEDIA_ACK -> {
+                        if (payload.size >= 4) {
+                            val fecDelta = readUInt32BE(payload, 0)
+                            if (fecDelta > 0L) {
+                                fecRecoveredFramesAtomic.addAndGet(fecDelta)
+                            }
+                        }
                     }
 
                     PKT_CLOSE -> {

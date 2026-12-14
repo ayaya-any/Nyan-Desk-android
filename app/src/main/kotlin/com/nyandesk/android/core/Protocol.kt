@@ -30,10 +30,12 @@ enum class MsgType(val code: Int) {
     RequestKeyframe(0x0105),
     Disconnect(0x0106),
     NetworkFeedback(0x0107),
+    CodecCapabilities(0x0108),
 
     // Media
     VideoFrame(0x0200),
     AudioFrame(0x0201),
+    StillFrame(0x0202),
 
     // Input & Clipboard
     MouseEvent(0x0300),
@@ -79,13 +81,16 @@ enum class PacketPriority(val level: Int) {
             MsgType.RequestKeyframe,
             MsgType.Disconnect,
             MsgType.NetworkFeedback,
+            MsgType.CodecCapabilities,
             MsgType.MouseEvent,
             MsgType.KeyEvent,
             MsgType.SpecialAction,
             -> Critical
 
             MsgType.AudioFrame -> Audio
-            MsgType.VideoFrame -> Video
+            MsgType.VideoFrame,
+            MsgType.StillFrame,
+            -> Video
 
             MsgType.ClipboardText,
             MsgType.FileListRequest,
@@ -118,9 +123,50 @@ data class NetworkFeedbackMsg(
     val flags: Int = 0,
 )
 
+object CodecCapBits {
+    const val TILE_DELTA: Int = 1 shl 0
+    const val H264: Int = 1 shl 1
+    const val HEVC: Int = 1 shl 2
+    const val AV1: Int = 1 shl 3
+    const val HEVC_444: Int = 1 shl 4
+    const val HYBRID_STILL: Int = 1 shl 5
+    const val UDP_MEDIA_DATAGRAM: Int = 1 shl 6
+}
+
+object CodecCapFlags {
+    const val AUTO_SELECT: Int = 0x01
+    const val PREFER_444: Int = 0x02
+    const val ENABLE_HYBRID_STILL: Int = 0x04
+    const val ENABLE_UDP_FEC: Int = 0x08
+}
+
+/** Optional codec & transport capability exchange (`MsgType.CodecCapabilities = 0x0108`, 12 bytes LE). */
+data class CodecCapabilitiesMsg(
+    val encodeCaps: Int = CodecCapBits.TILE_DELTA or CodecCapBits.H264,
+    val decodeCaps: Int = CodecCapBits.TILE_DELTA or CodecCapBits.H264,
+    val maxWidth: Int = 3840,
+    val maxHeight: Int = 2160,
+    val maxFps: Int = 60,
+    val flags: Int = CodecCapFlags.AUTO_SELECT or CodecCapFlags.ENABLE_HYBRID_STILL or CodecCapFlags.ENABLE_UDP_FEC,
+    val reserved: Int = 0,
+)
+
 enum class VideoCodecType(val code: Int, val label: String) {
     TileDelta(0, "Tile-Delta"),
-    H264(1, "H.264");
+    H264(1, "H.264"),
+    Hevc(2, "H.265"),
+    Av1(3, "AV1");
+
+    val capBit: Int
+        get() = when (this) {
+            TileDelta -> CodecCapBits.TILE_DELTA
+            H264 -> CodecCapBits.H264
+            Hevc -> CodecCapBits.HEVC
+            Av1 -> CodecCapBits.AV1
+        }
+
+    val isHardwareStream: Boolean
+        get() = this != TileDelta
 
     companion object {
         fun fromCode(code: Int): VideoCodecType = entries.firstOrNull { it.code == code } ?: TileDelta
@@ -605,6 +651,48 @@ object ProtocolCodec {
             decodeTimeMs = r.readU16(),
             flags = r.readU8(),
         )
+    }
+
+    fun serializeCodecCapabilities(msg: CodecCapabilitiesMsg): ByteArray = WireWriter(12)
+        .writeU16(msg.encodeCaps and 0xFFFF)
+        .writeU16(msg.decodeCaps and 0xFFFF)
+        .writeU16(msg.maxWidth and 0xFFFF)
+        .writeU16(msg.maxHeight and 0xFFFF)
+        .writeU8(msg.maxFps and 0xFF)
+        .writeU8(msg.flags and 0xFF)
+        .writeU16(msg.reserved and 0xFFFF)
+        .toByteArray()
+
+    fun deserializeCodecCapabilities(data: ByteArray): CodecCapabilitiesMsg {
+        val r = WireReader(data)
+        return CodecCapabilitiesMsg(
+            encodeCaps = r.readU16(),
+            decodeCaps = r.readU16(),
+            maxWidth = r.readU16(),
+            maxHeight = r.readU16(),
+            maxFps = r.readU8(),
+            flags = r.readU8(),
+            reserved = if (r.remaining >= 2) r.readU16() else 0,
+        )
+    }
+
+    /** Deterministic codec selection bit-identical to Rust `nyan_wire::negotiate_video_codec`. */
+    fun negotiateVideoCodec(
+        hostEncodeCaps: Int,
+        clientDecodeCaps: Int,
+        requested: VideoCodecType,
+        autoSelect: Boolean,
+    ): VideoCodecType {
+        val common = hostEncodeCaps and clientDecodeCaps
+        if (!autoSelect && (common and requested.capBit) != 0) {
+            return requested
+        }
+        return when {
+            (common and CodecCapBits.AV1) != 0 -> VideoCodecType.Av1
+            (common and CodecCapBits.HEVC) != 0 -> VideoCodecType.Hevc
+            (common and CodecCapBits.H264) != 0 -> VideoCodecType.H264
+            else -> VideoCodecType.TileDelta
+        }
     }
 
     fun serializeSwitchMonitor(index: Int): ByteArray = WireWriter(4).writeI32(index).toByteArray()

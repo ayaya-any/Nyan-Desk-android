@@ -1,19 +1,23 @@
 package com.nyandesk.android.media
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
+import com.nyandesk.android.core.CodecCapBits
+import com.nyandesk.android.core.VideoCodecType
 import com.nyandesk.android.core.VideoFrameMsg
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Low-latency hardware H.264 (Annex-B) decoder backed by Android `MediaCodec`,
+ * Low-latency hardware multi-codec decoder (H.264, H.265/HEVC, AV1) backed by Android `MediaCodec`,
  * rendering directly to a `Surface` for zero-copy 60 FPS desktop streaming.
  *
  * Low-latency upgrades:
  * - Configures `KEY_PRIORITY = 0`, `KEY_OPERATING_RATE = Short.MAX_VALUE`, and `KEY_LOW_LATENCY = 1` (API 30+)
+ * - Reconfigures seamlessly across H.264 (`video/avc`), H.265 (`video/hevc`), AV1 (`video/av01`), and mid-stream DRS
  * - Latest-frame rendering: drops queued intermediate output buffers (`render = false`) so latency never piles up
  * - Tracks EWMA decode time for closed-loop `NetworkFeedback (0x0107)` telemetry
  */
@@ -23,6 +27,7 @@ class H264HardwareDecoder(
 ) {
     private val lock = Any()
     private var codec: MediaCodec? = null
+    private var activeCodecType: VideoCodecType = VideoCodecType.H264
     private var surface: Surface? = null
     private var width: Int = 0
     private var height: Int = 0
@@ -48,7 +53,7 @@ class H264HardwareDecoder(
     }
 
     fun decode(frame: VideoFrameMsg): Boolean {
-        if (failed.get() || frame.width <= 0 || frame.height <= 0 || frame.payload.isEmpty()) {
+        if (failed.get() || !frame.codec.isHardwareStream || frame.width <= 0 || frame.height <= 0 || frame.payload.isEmpty()) {
             return false
         }
 
@@ -59,18 +64,18 @@ class H264HardwareDecoder(
                 return false
             }
 
-            if (codec == null || width != frame.width || height != frame.height) {
-                if (!configureLocked(frame.width, frame.height, targetSurface)) {
+            if (codec == null || activeCodecType != frame.codec || width != frame.width || height != frame.height) {
+                if (!configureLocked(frame.codec, frame.width, frame.height, targetSurface)) {
                     return false
                 }
                 waitingForKeyFrame = true
-                if (!frame.isKeyFrame && !containsKeyNal(frame.payload)) {
+                if (!frame.isKeyFrame && !containsKeyFrame(frame.codec, frame.payload)) {
                     onNeedKeyframe()
                     return false
                 }
             }
 
-            val isKey = frame.isKeyFrame || containsKeyNal(frame.payload)
+            val isKey = frame.isKeyFrame || containsKeyFrame(frame.codec, frame.payload)
             if (waitingForKeyFrame) {
                 if (!isKey) {
                     onNeedKeyframe()
@@ -117,7 +122,7 @@ class H264HardwareDecoder(
                 releaseCodecLocked()
                 waitingForKeyFrame = true
                 if (failed.compareAndSet(false, true)) {
-                    onHardwareFailure(e.message ?: "H.264 硬件解码异常")
+                    onHardwareFailure(e.message ?: "${frame.codec.label} 硬件解码异常")
                 }
                 false
             }
@@ -170,10 +175,11 @@ class H264HardwareDecoder(
         }
     }
 
-    private fun configureLocked(w: Int, h: Int, targetSurface: Surface): Boolean {
+    private fun configureLocked(codecType: VideoCodecType, w: Int, h: Int, targetSurface: Surface): Boolean {
         releaseCodecLocked()
+        val mime = mimeTypeFor(codecType) ?: return false
         return try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+            val format = MediaFormat.createVideoFormat(mime, w, h)
             format.setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time priority
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -181,10 +187,11 @@ class H264HardwareDecoder(
             }
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h, 1024 * 1024))
 
-            val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val mc = MediaCodec.createDecoderByType(mime)
             mc.configure(format, targetSurface, null, 0)
             mc.start()
             codec = mc
+            activeCodecType = codecType
             width = w
             height = h
             ptsUs = 0L
@@ -192,7 +199,7 @@ class H264HardwareDecoder(
         } catch (e: Exception) {
             releaseCodecLocked()
             if (failed.compareAndSet(false, true)) {
-                onHardwareFailure(e.message ?: "无法初始化 H.264 硬解器")
+                onHardwareFailure(e.message ?: "无法初始化 ${codecType.label} 硬解器")
             }
             false
         }
@@ -208,6 +215,55 @@ class H264HardwareDecoder(
     }
 
     companion object {
+        const val MIMETYPE_VIDEO_AV1: String = "video/av01"
+
+        fun mimeTypeFor(codecType: VideoCodecType): String? = when (codecType) {
+            VideoCodecType.H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+            VideoCodecType.Hevc -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            VideoCodecType.Av1 -> MIMETYPE_VIDEO_AV1
+            VideoCodecType.TileDelta -> null
+        }
+
+        /** Probes Android device `MediaCodecList` for supported video hardware/platform decoders. */
+        fun probeDecodeCaps(): Int {
+            var caps = CodecCapBits.TILE_DELTA or
+                CodecCapBits.H264 or
+                CodecCapBits.HYBRID_STILL or
+                CodecCapBits.UDP_MEDIA_DATAGRAM
+            runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                var hasHevc = false
+                var hasAv1Hw = false
+                for (info in list) {
+                    if (info.isEncoder) continue
+                    val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        info.isHardwareAccelerated
+                    } else {
+                        !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                            !info.name.startsWith("c2.android.", ignoreCase = true)
+                    }
+                    for (t in info.supportedTypes) {
+                        if (t.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)) {
+                            hasHevc = true
+                        } else if (t.equals(MIMETYPE_VIDEO_AV1, ignoreCase = true) && isHw) {
+                            // Only advertise AV1 if hardware-accelerated to protect mobile battery & latency
+                            hasAv1Hw = true
+                        }
+                    }
+                }
+                if (hasHevc) caps = caps or CodecCapBits.HEVC
+                if (hasAv1Hw) caps = caps or CodecCapBits.AV1
+            }
+            return caps
+        }
+
+        fun containsKeyFrame(codecType: VideoCodecType, payload: ByteArray): Boolean = when (codecType) {
+            VideoCodecType.H264 -> containsKeyNal(payload)
+            VideoCodecType.Hevc -> containsHevcKeyNal(payload)
+            VideoCodecType.Av1 -> containsAv1KeyObu(payload)
+            VideoCodecType.TileDelta -> true
+        }
+
         fun containsKeyNal(annexB: ByteArray): Boolean {
             val n = annexB.size
             var i = 0
@@ -224,6 +280,57 @@ class H264HardwareDecoder(
                     }
                 }
                 i++
+            }
+            return false
+        }
+
+        fun containsHevcKeyNal(annexB: ByteArray): Boolean {
+            val n = annexB.size
+            var i = 0
+            while (i + 4 < n) {
+                if (annexB[i].toInt() == 0 && annexB[i + 1].toInt() == 0) {
+                    val nalPos = when {
+                        annexB[i + 2].toInt() == 1 -> i + 3
+                        annexB[i + 2].toInt() == 0 && annexB[i + 3].toInt() == 1 -> i + 4
+                        else -> -1
+                    }
+                    if (nalPos in 0 until n) {
+                        val nalType = (annexB[nalPos].toInt() ushr 1) and 0x3F
+                        // HEVC IDR_W_RADL(19), IDR_N_LP(20), CRA(21), VPS(32), SPS(33), PPS(34)
+                        if (nalType in 19..21 || nalType in 32..34) return true
+                    }
+                }
+                i++
+            }
+            return false
+        }
+
+        fun containsAv1KeyObu(obus: ByteArray): Boolean {
+            var pos = 0
+            val n = obus.size
+            while (pos < n) {
+                val hdr = obus[pos++].toInt() and 0xFF
+                if ((hdr and 0x80) != 0) break // obu_forbidden_bit must be 0
+                val obuType = (hdr ushr 3) and 0x0F
+                val hasExtension = (hdr and 0x04) != 0
+                val hasSize = (hdr and 0x02) != 0
+                if (hasExtension) {
+                    if (pos >= n) break
+                    pos++
+                }
+                if (obuType == 1) return true // OBU_SEQUENCE_HEADER
+                if (!hasSize) break
+                var obuSize = 0L
+                var shift = 0
+                while (pos < n && shift < 56) {
+                    val b = obus[pos++].toInt() and 0xFF
+                    obuSize = obuSize or ((b and 0x7F).toLong() shl shift)
+                    if ((b and 0x80) == 0) break
+                    shift += 7
+                }
+                val nextPos = pos + obuSize
+                if (nextPos < pos || nextPos > n) break
+                pos = nextPos.toInt()
             }
             return false
         }

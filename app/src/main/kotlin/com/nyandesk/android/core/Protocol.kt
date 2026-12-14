@@ -171,7 +171,7 @@ data class CodecCapabilitiesMsg(
     val decodeCaps: Int = CodecCapBits.TILE_DELTA or CodecCapBits.H264,
     val maxWidth: Int = 3840,
     val maxHeight: Int = 2160,
-    val maxFps: Int = 60,
+    val maxFps: Int = 120,
     val flags: Int = CodecCapFlags.AUTO_SELECT or CodecCapFlags.ENABLE_HYBRID_STILL or CodecCapFlags.ENABLE_UDP_FEC,
     val reserved: Int = 0,
 )

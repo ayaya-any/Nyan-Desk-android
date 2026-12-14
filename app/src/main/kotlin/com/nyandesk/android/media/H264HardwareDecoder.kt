@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Low-latency hardware multi-codec decoder (H.264, H.265/HEVC, AV1) backed by Android `MediaCodec`,
- * rendering directly to a `Surface` for zero-copy 60 FPS desktop streaming.
+ * rendering directly to a `Surface` for zero-copy up to 120 FPS desktop streaming.
  *
  * Low-latency upgrades:
  * - Configures `KEY_PRIORITY = 0`, `KEY_OPERATING_RATE = Short.MAX_VALUE`, and `KEY_LOW_LATENCY = 1` (API 30+)
@@ -94,7 +94,7 @@ class H264HardwareDecoder(
                         if (buf.capacity() >= frame.payload.size) {
                             buf.put(frame.payload)
                             val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                            ptsUs += 16_667L
+                            ptsUs += 8_333L
                             mc.queueInputBuffer(inputIdx, 0, frame.payload.size, ptsUs, flags)
                         } else {
                             // Oversized payload cannot fit in input buffer; request clean keyframe

@@ -397,7 +397,7 @@ class RemoteClientSession(
             decodeCaps = localDecodeCaps,
             maxWidth = 3840,
             maxHeight = 2160,
-            maxFps = 60,
+            maxFps = 120,
             flags = flags,
             reserved = 0,
         )
@@ -435,7 +435,8 @@ class RemoteClientSession(
         if (!authenticated || !_uiState.value.permissions.allowInput) return
         if (action == MouseAction.Move) {
             val now = System.currentTimeMillis()
-            if (now - lastMouseMoveSentMs < MOUSE_MOVE_THROTTLE_MS) return
+            val throttleMs = if (config.targetFps >= 90) HIGH_FPS_MOUSE_MOVE_THROTTLE_MS else MOUSE_MOVE_THROTTLE_MS
+            if (now - lastMouseMoveSentMs < throttleMs) return
             lastMouseMoveSentMs = now
         }
         val msg = MouseEventMsg(
@@ -1008,5 +1009,6 @@ class RemoteClientSession(
 
     companion object {
         private const val MOUSE_MOVE_THROTTLE_MS: Long = 14L // ~70 Hz move cap
+        private const val HIGH_FPS_MOUSE_MOVE_THROTTLE_MS: Long = 8L // ~125 Hz move cap at 90/120 FPS
     }
 }

@@ -782,6 +782,10 @@ class RendezvousClient(
                         val sock = Socket()
                         sock.tcpNoDelay = true
                         sock.keepAlive = true
+                        runCatching {
+                            sock.receiveBufferSize = 1024 * 1024
+                            sock.sendBufferSize = 1024 * 1024
+                        }
                         sock.connect(InetSocketAddress(settings.serverHost, relayPort), 8000)
                         sock.soTimeout = 10_000
                         val out = sock.getOutputStream()

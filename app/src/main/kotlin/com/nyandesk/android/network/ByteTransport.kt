@@ -50,6 +50,8 @@ class TcpByteTransport(
             socket.tcpNoDelay = true
             socket.keepAlive = true
             socket.soTimeout = 0
+            socket.receiveBufferSize = 1024 * 1024
+            socket.sendBufferSize = 1024 * 1024
         }
     }
 
@@ -123,6 +125,10 @@ class TcpByteTransport(
             val socket = Socket()
             socket.tcpNoDelay = true
             socket.keepAlive = true
+            runCatching {
+                socket.receiveBufferSize = 1024 * 1024
+                socket.sendBufferSize = 1024 * 1024
+            }
             socket.connect(InetSocketAddress(host, port), timeoutMs)
             return TcpByteTransport(socket, TransportKind.DirectTcp)
         }

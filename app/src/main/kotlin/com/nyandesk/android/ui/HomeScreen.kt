@@ -1235,8 +1235,11 @@ private fun SettingsTab(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(24, 30, 60).forEach { fps ->
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(24, 30, 60, 90, 120).forEach { fps ->
                         FilterChip(
                             selected = controlPrefs.targetFps == fps,
                             onClick = { onSaveControlPrefs(controlPrefs.copy(targetFps = fps)) },

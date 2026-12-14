@@ -1,6 +1,7 @@
 package com.nyandesk.android.network
 
 import com.nyandesk.android.core.Aes256GcmCipher
+import com.nyandesk.android.core.MouseAction
 import com.nyandesk.android.core.MsgType
 import com.nyandesk.android.core.PacketPriority
 import com.nyandesk.android.core.ProtocolConstants
@@ -10,18 +11,18 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Framed & AES-256-GCM encrypted connection matching `Nyan-Desk/src/network/SecureConnection.cpp`.
+ * Framed & AES-256-GCM encrypted connection aligned with `Nyan-Desk-Core/crates/nyan-transport`.
  *
- * Protocol v2 upgrade:
- * - 3-tier priority outgoing scheduler (`Critical > Media > Bulk`)
- * - Flush-time AES-256-GCM sequencing so Critical input/ping safely preempts queued Bulk file transfers
- *   without violating monotonic GCM sequence numbers
- * - Bulk backpressure pause (`>= 64 KB`) so file uploads never starve control or audio/video frames
+ * Low-bandwidth & low-latency guarantees:
+ * - 4-tier strict priority outgoing scheduler (`Critical > Audio > Video > Bulk`)
+ * - Flush-time AES-256-GCM sequencing so Critical input/feedback/audio safely preempts Bulk
+ * - Coalesces consecutive `MouseAction.Move` frames at the tail of Critical without crossing clicks/keys
+ * - Bounded Audio queue (8 packets) & keyframe preemption on Video queue
+ * - O(N) growable receive byte buffer with read/write cursor (no per-chunk full-buffer copies)
  */
 class SecureConnection(
     private val transport: ByteTransport,
@@ -30,12 +31,16 @@ class SecureConnection(
 
     private val queueLock = Any()
     private val writeLock = Any()
-    private val queues = Array(3) { ArrayDeque<PendingFrame>() }
+    private val queues = Array(PacketPriority.TIER_COUNT) { ArrayDeque<PendingFrame>() }
+    private val tierBytes = LongArray(PacketPriority.TIER_COUNT)
     private var draining = false
     private var retryJob: Job? = null
     private var activeScope: CoroutineScope? = null
 
-    private val recvBuffer = ByteArrayOutputStream(65536)
+    // O(N) growable receive ring/linear buffer with cursor
+    private var recvBuf = ByteArray(65536)
+    private var recvReadPos = 0
+    private var recvWritePos = 0
 
     @Volatile
     private var encrypted: Boolean = false
@@ -56,6 +61,16 @@ class SecureConnection(
     val totalBytesSent: Long get() = bytesSent.get()
     val totalBytesReceived: Long get() = bytesReceived.get()
     val pendingBytesToWrite: Long get() = transport.pendingBytesToWrite + queuedBytes.get()
+
+    /** Exposes queued audio/video + transport bytes excluding Bulk file transfers. */
+    val mediaBacklogBytes: Long
+        get() = synchronized(queueLock) {
+            transport.pendingBytesToWrite +
+                tierBytes[PacketPriority.Audio.level] +
+                tierBytes[PacketPriority.Video.level]
+        }
+
+    fun udpChannelOrNull(): ReliableUdpChannel? = transport as? ReliableUdpChannel
 
     fun enableEncryption(
         sendKey32: ByteArray,
@@ -79,9 +94,49 @@ class SecureConnection(
         if (payload.size > ProtocolConstants.MAX_PACKET_PAYLOAD_SIZE) return false
 
         val priority = PacketPriority.forMsgType(type)
+        val frameCost = (payload.size + ProtocolConstants.FRAME_HEADER_SIZE).toLong()
+
         synchronized(queueLock) {
-            queues[priority.level].addLast(PendingFrame(type, payload))
-            queuedBytes.addAndGet((payload.size + ProtocolConstants.FRAME_HEADER_SIZE).toLong())
+            val q = queues[priority.level]
+            when (priority) {
+                PacketPriority.Critical -> {
+                    // Coalesce consecutive MouseAction.Move events without ever crossing clicks/keys
+                    if (isMouseMove(type, payload) && q.isNotEmpty() && isMouseMove(q.peekLast()!!.type, q.peekLast()!!.payload)) {
+                        val old = q.removeLast()
+                        val oldCost = (old.payload.size + ProtocolConstants.FRAME_HEADER_SIZE).toLong()
+                        tierBytes[priority.level] -= oldCost
+                        queuedBytes.addAndGet(-oldCost)
+                    }
+                }
+
+                PacketPriority.Audio -> {
+                    while (q.size >= MAX_QUEUED_AUDIO_PACKETS) {
+                        val dropped = q.removeFirst()
+                        val droppedCost = (dropped.payload.size + ProtocolConstants.FRAME_HEADER_SIZE).toLong()
+                        tierBytes[priority.level] -= droppedCost
+                        queuedBytes.addAndGet(-droppedCost)
+                    }
+                }
+
+                PacketPriority.Video -> {
+                    // If a new keyframe arrives, purge stale queued video frames ahead of it
+                    if (type == MsgType.VideoFrame && isVideoKeyframePayload(payload) && q.isNotEmpty()) {
+                        var droppedBytes = 0L
+                        while (q.isNotEmpty()) {
+                            val old = q.removeFirst()
+                            droppedBytes += (old.payload.size + ProtocolConstants.FRAME_HEADER_SIZE).toLong()
+                        }
+                        tierBytes[priority.level] -= droppedBytes
+                        queuedBytes.addAndGet(-droppedBytes)
+                    }
+                }
+
+                PacketPriority.Bulk -> Unit
+            }
+
+            q.addLast(PendingFrame(type, payload))
+            tierBytes[priority.level] += frameCost
+            queuedBytes.addAndGet(frameCost)
         }
         return drainOutgoingQueues(forceAll = false)
     }
@@ -101,17 +156,43 @@ class SecureConnection(
                 val next: PendingFrame = synchronized(queueLock) {
                     val backlog = transport.pendingBytesToWrite
                     val criticalQ = queues[PacketPriority.Critical.level]
-                    val mediaQ = queues[PacketPriority.Media.level]
+                    val audioQ = queues[PacketPriority.Audio.level]
+                    val videoQ = queues[PacketPriority.Video.level]
                     val bulkQ = queues[PacketPriority.Bulk.level]
 
-                    val picked = when {
-                        criticalQ.isNotEmpty() -> criticalQ.removeFirst()
-                        mediaQ.isNotEmpty() && (forceAll || backlog < MEDIA_BACKPRESSURE_BYTES) -> mediaQ.removeFirst()
-                        bulkQ.isNotEmpty() && (forceAll || backlog < BULK_BACKPRESSURE_BYTES) -> bulkQ.removeFirst()
-                        else -> null
+                    val pickedTier: Int
+                    val picked: PendingFrame?
+                    when {
+                        criticalQ.isNotEmpty() -> {
+                            pickedTier = PacketPriority.Critical.level
+                            picked = criticalQ.removeFirst()
+                        }
+
+                        audioQ.isNotEmpty() && (forceAll || backlog < AUDIO_BACKPRESSURE_BYTES) -> {
+                            pickedTier = PacketPriority.Audio.level
+                            picked = audioQ.removeFirst()
+                        }
+
+                        videoQ.isNotEmpty() && (forceAll || backlog < VIDEO_BACKPRESSURE_BYTES) -> {
+                            pickedTier = PacketPriority.Video.level
+                            picked = videoQ.removeFirst()
+                        }
+
+                        bulkQ.isNotEmpty() && (forceAll || backlog < BULK_BACKPRESSURE_BYTES) -> {
+                            pickedTier = PacketPriority.Bulk.level
+                            picked = bulkQ.removeFirst()
+                        }
+
+                        else -> {
+                            pickedTier = -1
+                            picked = null
+                        }
                     }
+
                     if (picked != null) {
-                        queuedBytes.addAndGet(-(picked.payload.size + ProtocolConstants.FRAME_HEADER_SIZE).toLong())
+                        val cost = (picked.payload.size + ProtocolConstants.FRAME_HEADER_SIZE).toLong()
+                        tierBytes[pickedTier] = (tierBytes[pickedTier] - cost).coerceAtLeast(0L)
+                        queuedBytes.addAndGet(-cost)
                         picked
                     } else {
                         draining = false
@@ -142,7 +223,7 @@ class SecureConnection(
         if (hasPending && scope != null && (retryJob == null || !retryJob!!.isActive)) {
             retryJob = scope.launch(Dispatchers.IO) {
                 while (isActive && isOpen) {
-                    delay(10)
+                    delay(8)
                     drainOutgoingQueues(forceAll = false)
                     val stillPending = synchronized(queueLock) { queues.any { it.isNotEmpty() } }
                     if (!stillPending) break
@@ -207,9 +288,36 @@ class SecureConnection(
         retryJob = null
         synchronized(queueLock) {
             queues.forEach { it.clear() }
+            tierBytes.fill(0L)
             queuedBytes.set(0L)
         }
         transport.close()
+    }
+
+    private fun appendToRecvBuffer(chunk: ByteArray) {
+        val unread = recvWritePos - recvReadPos
+        if (recvReadPos > 0 && (recvBuf.size - recvWritePos < chunk.size || recvReadPos > recvBuf.size / 2)) {
+            if (unread > 0) {
+                System.arraycopy(recvBuf, recvReadPos, recvBuf, 0, unread)
+            }
+            recvReadPos = 0
+            recvWritePos = unread
+        }
+        val required = recvWritePos + chunk.size
+        if (required > recvBuf.size) {
+            var newCap = maxOf(recvBuf.size * 2, required)
+            val maxAllowed = ProtocolConstants.MAX_PACKET_PAYLOAD_SIZE + ProtocolConstants.FRAME_HEADER_SIZE + 65536
+            if (newCap > maxAllowed) newCap = maxOf(required, maxAllowed)
+            val grown = ByteArray(newCap)
+            if (unread > 0) {
+                System.arraycopy(recvBuf, recvReadPos, grown, 0, unread)
+            }
+            recvBuf = grown
+            recvReadPos = 0
+            recvWritePos = unread
+        }
+        System.arraycopy(chunk, 0, recvBuf, recvWritePos, chunk.size)
+        recvWritePos += chunk.size
     }
 
     private fun processIncomingBytes(
@@ -218,15 +326,12 @@ class SecureConnection(
         onError: (String) -> Unit,
     ) {
         bytesReceived.addAndGet(chunk.size.toLong())
-        recvBuffer.write(chunk)
+        appendToRecvBuffer(chunk)
 
-        val data = recvBuffer.toByteArray()
-        var offset = 0
-
-        while (data.size - offset >= ProtocolConstants.FRAME_HEADER_SIZE) {
-            val magic = readIntBE(data, offset)
-            val rawType = readUShortBE(data, offset + 4)
-            val bodyLen = readIntBE(data, offset + 6)
+        while (recvWritePos - recvReadPos >= ProtocolConstants.FRAME_HEADER_SIZE) {
+            val magic = readIntBE(recvBuf, recvReadPos)
+            val rawType = readUShortBE(recvBuf, recvReadPos + 4)
+            val bodyLen = readIntBE(recvBuf, recvReadPos + 6)
 
             if (magic != ProtocolConstants.FRAME_MAGIC || bodyLen < 0 || bodyLen > ProtocolConstants.MAX_PACKET_PAYLOAD_SIZE) {
                 onError("协议帧头校验失败")
@@ -235,12 +340,13 @@ class SecureConnection(
             }
 
             val totalLen = ProtocolConstants.FRAME_HEADER_SIZE + bodyLen
-            if (data.size - offset < totalLen) {
+            if (recvWritePos - recvReadPos < totalLen) {
                 break
             }
 
-            val body = data.copyOfRange(offset + ProtocolConstants.FRAME_HEADER_SIZE, offset + totalLen)
-            offset += totalLen
+            val bodyStart = recvReadPos + ProtocolConstants.FRAME_HEADER_SIZE
+            val body = recvBuf.copyOfRange(bodyStart, bodyStart + bodyLen)
+            recvReadPos += totalLen
 
             val plaintext = if (encrypted) {
                 val seq = recvSeq++
@@ -268,15 +374,29 @@ class SecureConnection(
             if (!isOpen) return
         }
 
-        recvBuffer.reset()
-        if (offset < data.size) {
-            recvBuffer.write(data, offset, data.size - offset)
+        if (recvReadPos == recvWritePos) {
+            recvReadPos = 0
+            recvWritePos = 0
+            // Shrink oversized buffer once drained to avoid holding multi-MB memory indefinitely
+            if (recvBuf.size > 512 * 1024) {
+                recvBuf = ByteArray(65536)
+            }
         }
     }
 
     companion object {
         const val BULK_BACKPRESSURE_BYTES: Long = 64L * 1024L
-        const val MEDIA_BACKPRESSURE_BYTES: Long = 512L * 1024L
+        const val VIDEO_BACKPRESSURE_BYTES: Long = 384L * 1024L
+        const val AUDIO_BACKPRESSURE_BYTES: Long = 512L * 1024L
+        const val MAX_QUEUED_AUDIO_PACKETS: Int = 8
+
+        private fun isMouseMove(type: MsgType, payload: ByteArray): Boolean =
+            type == MsgType.MouseEvent && payload.isNotEmpty() && (payload[0].toInt() and 0xFF) == MouseAction.Move.code
+
+        private fun isVideoKeyframePayload(payload: ByteArray): Boolean {
+            // VideoFrameMsg header layout: frameId(8) + timestampMs(8) + codec(1) + w(2) + h(2) + mon(4) + isKeyFrame(1)
+            return payload.size >= 26 && payload[25].toInt() != 0
+        }
 
         fun buildAad(msgType: Int, seq: Long): ByteArray {
             val aad = ByteArray(10)

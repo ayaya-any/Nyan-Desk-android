@@ -6,10 +6,16 @@ import android.os.Build
 import android.view.Surface
 import com.nyandesk.android.core.VideoFrameMsg
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Low-latency hardware H.264 (Annex-B) decoder backed by Android `MediaCodec`,
  * rendering directly to a `Surface` for zero-copy 60 FPS desktop streaming.
+ *
+ * Low-latency upgrades:
+ * - Configures `KEY_PRIORITY = 0`, `KEY_OPERATING_RATE = Short.MAX_VALUE`, and `KEY_LOW_LATENCY = 1` (API 30+)
+ * - Latest-frame rendering: drops queued intermediate output buffers (`render = false`) so latency never piles up
+ * - Tracks EWMA decode time for closed-loop `NetworkFeedback (0x0107)` telemetry
  */
 class H264HardwareDecoder(
     private val onNeedKeyframe: () -> Unit,
@@ -24,6 +30,9 @@ class H264HardwareDecoder(
     private var ptsUs = 0L
     private val bufferInfo = MediaCodec.BufferInfo()
     private val failed = AtomicBoolean(false)
+    private val ewmaDecodeMs = AtomicInteger(0)
+
+    val averageDecodeTimeMs: Int get() = ewmaDecodeMs.get()
 
     fun attachSurface(newSurface: Surface?) {
         synchronized(lock) {
@@ -43,6 +52,7 @@ class H264HardwareDecoder(
             return false
         }
 
+        val startNs = System.nanoTime()
         synchronized(lock) {
             val targetSurface = surface
             if (targetSurface == null || !targetSurface.isValid) {
@@ -71,7 +81,7 @@ class H264HardwareDecoder(
 
             val mc = codec ?: return false
             return try {
-                val inputIdx = mc.dequeueInputBuffer(15_000L)
+                val inputIdx = mc.dequeueInputBuffer(12_000L)
                 if (inputIdx >= 0) {
                     val buf = mc.getInputBuffer(inputIdx)
                     if (buf != null) {
@@ -79,27 +89,30 @@ class H264HardwareDecoder(
                         if (buf.capacity() >= frame.payload.size) {
                             buf.put(frame.payload)
                             val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                            ptsUs += 33_333L
+                            ptsUs += 16_667L
                             mc.queueInputBuffer(inputIdx, 0, frame.payload.size, ptsUs, flags)
                         } else {
+                            // Oversized payload cannot fit in input buffer; request clean keyframe
                             mc.queueInputBuffer(inputIdx, 0, 0, 0, 0)
+                            waitingForKeyFrame = true
+                            onNeedKeyframe()
+                            return false
                         }
                     }
+                } else {
+                    // Decoder stalled; drain pending outputs first and request recovery if stuck
+                    drainOutputsLatestOnlyLocked(mc)
+                    return false
                 }
 
-                var rendered = false
-                for (attempt in 0 until 8) {
-                    val outIdx = mc.dequeueOutputBuffer(bufferInfo, if (attempt == 0) 4_000L else 0L)
-                    when {
-                        outIdx >= 0 -> {
-                            mc.releaseOutputBuffer(outIdx, true)
-                            rendered = true
-                        }
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
-                        else -> break
-                    }
+                val rendered = drainOutputsLatestOnlyLocked(mc)
+                if (rendered) {
+                    val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceIn(0, 500)
+                    val prev = ewmaDecodeMs.get()
+                    val next = if (prev == 0) elapsedMs else ((prev * 3 + elapsedMs) / 4)
+                    ewmaDecodeMs.set(next)
                 }
-                rendered || true
+                rendered
             } catch (e: Exception) {
                 releaseCodecLocked()
                 waitingForKeyFrame = true
@@ -111,11 +124,42 @@ class H264HardwareDecoder(
         }
     }
 
+    /**
+     * Drains all immediately available output buffers from MediaCodec, dropping stale intermediate
+     * frames (`render = false`) and rendering only the newest decoded frame (`render = true`).
+     */
+    private fun drainOutputsLatestOnlyLocked(mc: MediaCodec): Boolean {
+        var latestOutIdx = -1
+        for (attempt in 0 until 8) {
+            val timeoutUs = if (attempt == 0 && latestOutIdx < 0) 3_000L else 0L
+            val outIdx = mc.dequeueOutputBuffer(bufferInfo, timeoutUs)
+            when {
+                outIdx >= 0 -> {
+                    if (latestOutIdx >= 0) {
+                        // Drop stale intermediate buffer so visual latency never accumulates
+                        mc.releaseOutputBuffer(latestOutIdx, false)
+                    }
+                    latestOutIdx = outIdx
+                }
+
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
+                else -> break
+            }
+        }
+        return if (latestOutIdx >= 0) {
+            mc.releaseOutputBuffer(latestOutIdx, true)
+            true
+        } else {
+            false
+        }
+    }
+
     fun reset() {
         synchronized(lock) {
             releaseCodecLocked()
             waitingForKeyFrame = true
             failed.set(false)
+            ewmaDecodeMs.set(0)
         }
     }
 
@@ -130,10 +174,12 @@ class H264HardwareDecoder(
         releaseCodecLocked()
         return try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time priority
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h, 512 * 1024))
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h, 1024 * 1024))
 
             val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             mc.configure(format, targetSurface, null, 0)

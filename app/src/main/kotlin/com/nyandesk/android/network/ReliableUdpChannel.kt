@@ -31,13 +31,15 @@ data class UdpEndpoint(
 
 /**
  * NAT-punched P2P reliable ordered byte stream over UDP, wire-compatible with
- * `Nyan-Desk/src/network/ReliableUdpChannel.cpp`.
+ * `Nyan-Desk-Core/crates/nyan-transport/src/reliable_udp.rs`.
  *
- * Protocol v2 upgrades:
+ * Low-bandwidth & low-latency transport upgrades:
  * - IPv6-first candidate priority (`[ipv6]:port` parsing + `2000::/3` global unicast sorting)
- * - RFC 6298 Jacobson/Karels EWMA RTT/RTO estimator
- * - AIMD dynamic congestion window (`cwnd` 16..192 packets, slow start + congestion avoidance)
- * - SACK fast-retransmit when >= 2 higher packets are selectively acknowledged
+ * - 512 KB UDP send/receive socket buffers
+ * - Windowed 20s `minRttMs` + delay-aware congestion trimming before router bufferbloat occurs
+ * - 4 ms token-bucket pacing (burst cap 4 packets) to prevent micro-burst packet drops on low-BW links
+ * - Early Retransmit + Tail Loss Probe (PTO) + SACK fast-retransmit
+ * - Delayed/coalesced ACK (every 2nd in-order packet or 8 ms; immediate on SACK gap)
  */
 class ReliableUdpChannel(
     private val socket: DatagramSocket = DatagramSocket(),
@@ -46,12 +48,18 @@ class ReliableUdpChannel(
         const val MAGIC: Int = 0x4E55 // "NU"
         const val HEADER_SIZE: Int = 18
         const val MAX_CHUNK_SIZE: Int = 1160
-        const val MIN_CWND: Double = 16.0
-        const val INITIAL_CWND: Double = 32.0
-        const val INITIAL_SSTHRESH: Double = 64.0
+        const val MIN_CWND: Double = 4.0
+        const val INITIAL_CWND: Double = 14.0
+        const val INITIAL_SSTHRESH: Double = 48.0
         const val MAX_CWND: Double = 192.0
         const val MIN_RTO_MS: Double = 45.0
         const val MAX_RTO_MS: Double = 600.0
+        const val DELAY_TRIM_THRESHOLD_MS: Double = 25.0
+        const val MIN_RTT_WINDOW_MS: Long = 20_000L
+        const val PACING_TICK_MS: Long = 4L
+        const val PACING_MAX_BURST_PKTS: Double = 4.0
+        const val DELAYED_ACK_MAX_MS: Long = 8L
+        const val UDP_SOCKET_BUF_BYTES: Int = 512 * 1024
 
         const val PKT_PUNCH = 1
         const val PKT_PUNCH_ACK = 2
@@ -147,6 +155,13 @@ class ReliableUdpChannel(
                 (src[off + 3].toLong() and 0xFFL))
     }
 
+    init {
+        runCatching {
+            socket.sendBufferSize = UDP_SOCKET_BUF_BYTES
+            socket.receiveBufferSize = UDP_SOCKET_BUF_BYTES
+        }
+    }
+
     private data class InFlightPacket(
         val seq: Long,
         val rawDatagram: ByteArray,
@@ -176,17 +191,30 @@ class ReliableUdpChannel(
     private var expectedRecvSeq: Long = 1L
     private var lastPeerActivityMs: Long = 0L
 
-    // RFC 6298 EWMA RTT/RTO & AIMD cwnd state
+    // RFC 6298 EWMA RTT/RTO + windowed minRTT + delay-aware cwnd + token-bucket pacing
     private var srttMs: Double = 40.0
     private var rttvarMs: Double = 20.0
     private var rtoMs: Double = 120.0
+    private var minRttMs: Double = 0.0
+    private var minRttUpdatedMs: Long = 0L
     private var hasRttSample: Boolean = false
     private var cwnd: Double = INITIAL_CWND
     private var ssthresh: Double = INITIAL_SSTHRESH
     private var lastCongestionEpochMs: Long = 0L
+    private var lastDelayTrimMs: Long = 0L
+
+    // Pacing token bucket (in packet units)
+    private var pacingTokens: Double = PACING_MAX_BURST_PKTS
+    private var lastPacingRefillMs: Long = 0L
+
+    // Delayed ACK state
+    private var unackedInOrderCount: Int = 0
+    private var firstUnackedDataMs: Long = 0L
 
     private val estimatedRttAtomic = AtomicInteger(0)
+    private val minRttAtomic = AtomicInteger(0)
     private val cwndAtomic = AtomicInteger(INITIAL_CWND.toInt())
+    private val estimatedBwBpsAtomic = AtomicLong(0L)
     private val pendingBytesAtomic = AtomicLong(0L)
 
     private val sendPending = ArrayDeque<ByteArray>()
@@ -211,7 +239,9 @@ class ReliableUdpChannel(
 
     val localPort: Int get() = socket.localPort
     val estimatedRttMs: Int get() = estimatedRttAtomic.get()
+    val estimatedMinRttMs: Int get() = minRttAtomic.get()
     val currentCwnd: Int get() = cwndAtomic.get()
+    val estimatedBandwidthBps: Long get() = estimatedBwBpsAtomic.get()
 
     suspend fun punch(
         scope: CoroutineScope,
@@ -290,7 +320,7 @@ class ReliableUdpChannel(
                 sendPending.addLast(bytes.copyOfRange(offset, offset + len))
                 offset += len
             }
-            flushSendWindowLocked()
+            flushSendWindowLocked(System.currentTimeMillis())
             updatePendingBytesLocked()
         }
         return true
@@ -372,8 +402,10 @@ class ReliableUdpChannel(
                         sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), sender, senderPort)
                     }
                     if (gotPeerAck && !established) {
+                        val now = System.currentTimeMillis()
                         established = true
-                        lastPeerActivityMs = System.currentTimeMillis()
+                        lastPeerActivityMs = now
+                        lastPacingRefillMs = now
                         punchSignal.complete(true)
                     }
                     continue
@@ -413,6 +445,7 @@ class ReliableUdpChannel(
     private fun handleIncomingData(seq: Long, ack: Long, sack: Long, payload: ByteArray) {
         var readyBytes: ByteArray? = null
         var cb: ((ByteArray) -> Unit)? = null
+        val now = System.currentTimeMillis()
 
         synchronized(stateLock) {
             handleAckInfoLocked(ack, sack)
@@ -420,12 +453,20 @@ class ReliableUdpChannel(
                 val out = ByteArrayOutputStream(payload.size * 2)
                 out.write(payload)
                 expectedRecvSeq++
+                var filledGap = false
                 while (true) {
                     val next = recvReorder.remove(expectedRecvSeq) ?: break
                     out.write(next)
                     expectedRecvSeq++
+                    filledGap = true
                 }
-                sendAckLocked()
+                // Delayed/coalesced ACK: immediate if filling a gap or >= 2 in-order packets received
+                unackedInOrderCount++
+                if (firstUnackedDataMs == 0L) firstUnackedDataMs = now
+                if (filledGap || recvReorder.isNotEmpty() || unackedInOrderCount >= 2) {
+                    sendAckLocked()
+                }
+
                 val assembled = out.toByteArray()
                 if (assembled.isNotEmpty()) {
                     cb = dataCallback
@@ -437,8 +478,10 @@ class ReliableUdpChannel(
                 }
             } else if (seq > expectedRecvSeq && seq < expectedRecvSeq + 256) {
                 recvReorder.putIfAbsent(seq, payload)
+                // Immediate SACK on out-of-order arrival so sender fast-retransmits quickly
                 sendAckLocked()
             } else {
+                // Duplicate packet: ack immediately to heal lost ACK
                 sendAckLocked()
             }
         }
@@ -453,14 +496,21 @@ class ReliableUdpChannel(
     private fun startArqAndKeepAlive(scope: CoroutineScope) {
         arqJob = scope.launch(Dispatchers.IO) {
             while (isActive && established && !closed.get()) {
-                delay(12)
+                delay(PACING_TICK_MS)
                 val now = System.currentTimeMillis()
                 synchronized(stateLock) {
+                    // Flush delayed ACK if >= DELAYED_ACK_MAX_MS elapsed
+                    if (unackedInOrderCount > 0 && firstUnackedDataMs > 0L &&
+                        now - firstUnackedDataMs >= DELAYED_ACK_MAX_MS
+                    ) {
+                        sendAckLocked()
+                    }
+
                     var resent = 0
                     var hadTimeoutLoss = false
                     val addr = remoteAddr
                     val port = remotePort
-                    if (addr != null && port > 0) {
+                    if (addr != null && port > 0 && inFlight.isNotEmpty()) {
                         for (pkt in inFlight.values) {
                             val backoff = 1.5.pow(minOf(pkt.retries, 4))
                             val rto = minOf((rtoMs * backoff).toLong(), 1200L)
@@ -469,14 +519,25 @@ class ReliableUdpChannel(
                                 pkt.lastSentMs = now
                                 pkt.retries++
                                 hadTimeoutLoss = true
-                                if (++resent >= 16) break
+                                if (++resent >= 8) break
+                            }
+                        }
+
+                        // Tail Loss Probe (PTO): when queue is empty and small tail inFlight stalls
+                        if (resent == 0 && sendPending.isEmpty() && inFlight.size <= 3) {
+                            val last = inFlight.lastEntry()?.value
+                            val ptoMs = maxOf(25L, (srttMs * 2.0).toLong()).coerceAtMost(250L)
+                            if (last != null && last.retries == 0 && now - last.lastSentMs >= ptoMs) {
+                                sendRaw(last.rawDatagram, addr, port)
+                                last.lastSentMs = now
+                                last.retries++
                             }
                         }
                     }
                     if (hadTimeoutLoss) {
                         onCongestionEventLocked(now)
                     }
-                    flushSendWindowLocked()
+                    flushSendWindowLocked(now)
                     updatePendingBytesLocked()
                 }
             }
@@ -502,18 +563,43 @@ class ReliableUdpChannel(
         }
     }
 
-    private fun updateRttSampleLocked(sampleMs: Long) {
+    private fun updateRttSampleLocked(sampleMs: Long, nowMs: Long) {
         val rtt = sampleMs.toDouble().coerceIn(1.0, 2000.0)
         if (!hasRttSample) {
             srttMs = rtt
             rttvarMs = rtt * 0.5
+            minRttMs = rtt
+            minRttUpdatedMs = nowMs
             hasRttSample = true
         } else {
             rttvarMs = 0.75 * rttvarMs + 0.25 * abs(srttMs - rtt)
             srttMs = 0.875 * srttMs + 0.125 * rtt
+            if (rtt <= minRttMs || nowMs - minRttUpdatedMs >= MIN_RTT_WINDOW_MS) {
+                minRttMs = rtt
+                minRttUpdatedMs = nowMs
+            }
         }
         rtoMs = (srttMs + maxOf(15.0, 4.0 * rttvarMs)).coerceIn(MIN_RTO_MS, MAX_RTO_MS)
         estimatedRttAtomic.set(srttMs.roundToInt())
+        minRttAtomic.set(minRttMs.roundToInt())
+
+        // Delay-aware proactive congestion trimming before router queue overflows
+        val queueingDelayMs = srttMs - minRttMs
+        val trimInterval = maxOf(80L, srttMs.toLong())
+        if (queueingDelayMs > DELAY_TRIM_THRESHOLD_MS &&
+            cwnd > MIN_CWND &&
+            nowMs - lastDelayTrimMs >= trimInterval
+        ) {
+            lastDelayTrimMs = nowMs
+            cwnd = maxOf(MIN_CWND, cwnd * 0.85)
+            ssthresh = maxOf(MIN_CWND, minOf(ssthresh, cwnd))
+            cwndAtomic.set(cwnd.toInt())
+        }
+
+        // Update BWE telemetry: (cwnd * MSS * 8 bits) / srttSec
+        val srttSec = maxOf(0.005, srttMs / 1000.0)
+        val bwBps = ((cwnd * MAX_CHUNK_SIZE * 8.0) / srttSec).toLong()
+        estimatedBwBpsAtomic.set(bwBps)
     }
 
     private fun onCongestionEventLocked(nowMs: Long) {
@@ -539,28 +625,52 @@ class ReliableUdpChannel(
         val addr = remoteAddr ?: return
         val port = remotePort
         if (port <= 0) return
+        unackedInOrderCount = 0
+        firstUnackedDataMs = 0L
         val pkt = buildPacket(PKT_ACK, 0, expectedRecvSeq, computeSackMaskLocked())
         sendRaw(pkt, addr, port)
     }
 
-    private fun flushSendWindowLocked() {
+    private fun refillPacingTokensLocked(nowMs: Long) {
+        if (lastPacingRefillMs == 0L) {
+            lastPacingRefillMs = nowMs
+            pacingTokens = PACING_MAX_BURST_PKTS
+            return
+        }
+        val elapsedMs = (nowMs - lastPacingRefillMs).coerceAtLeast(0L)
+        if (elapsedMs == 0L) return
+        lastPacingRefillMs = nowMs
+
+        // Pace rate = 1.25 * cwnd / srtt (packets per ms), floor at 0.25 pkt/ms (~2.3 Mbps / 1 pkt per 4 ms)
+        val effectiveRttMs = maxOf(8.0, srttMs)
+        val pktsPerMs = maxOf(0.25, (cwnd * 1.25) / effectiveRttMs)
+        pacingTokens = minOf(PACING_MAX_BURST_PKTS, pacingTokens + elapsedMs * pktsPerMs)
+    }
+
+    private fun flushSendWindowLocked(nowMs: Long) {
         if (!established || closed.get()) return
         val addr = remoteAddr ?: return
         val port = remotePort
         if (port <= 0) return
-        val now = System.currentTimeMillis()
+
+        refillPacingTokensLocked(nowMs)
         val sack = computeSackMaskLocked()
         val effectiveCwnd = cwnd.toInt().coerceIn(MIN_CWND.toInt(), MAX_CWND.toInt())
 
         while (sendPending.isNotEmpty() &&
             inFlight.size < effectiveCwnd &&
-            (nextSendSeq - sendUnackedBase) < 256L
+            (nextSendSeq - sendUnackedBase) < 256L &&
+            pacingTokens >= 1.0
         ) {
             val chunk = sendPending.removeFirst()
             val seq = nextSendSeq++
             val dgram = buildPacket(PKT_DATA, seq, expectedRecvSeq, sack, chunk)
             sendRaw(dgram, addr, port)
-            inFlight[seq] = InFlightPacket(seq, dgram, firstSentMs = now, lastSentMs = now)
+            inFlight[seq] = InFlightPacket(seq, dgram, firstSentMs = nowMs, lastSentMs = nowMs)
+            pacingTokens -= 1.0
+            // Piggybacked ACK satisfies pending delayed ACK
+            unackedInOrderCount = 0
+            firstUnackedDataMs = 0L
         }
     }
 
@@ -575,7 +685,7 @@ class ReliableUdpChannel(
                 val entry = it.next()
                 if (entry.key < cumAck) {
                     if (entry.value.retries == 0 && entry.value.firstSentMs > 0L) {
-                        updateRttSampleLocked(now - entry.value.firstSentMs)
+                        updateRttSampleLocked(now - entry.value.firstSentMs, now)
                     }
                     it.remove()
                     newlyAcked++
@@ -591,20 +701,22 @@ class ReliableUdpChannel(
                     val removed = inFlight.remove(cumAck + 1L + bit)
                     if (removed != null) {
                         if (removed.retries == 0 && removed.firstSentMs > 0L) {
-                            updateRttSampleLocked(now - removed.firstSentMs)
+                            updateRttSampleLocked(now - removed.firstSentMs, now)
                         }
                         newlyAcked++
                     }
                 }
             }
 
-            // Fast retransmit when >= 2 packets beyond cumAck are selectively ACKed
-            if (java.lang.Long.bitCount(sackMask and 0xFFFFFFFFL) >= 2) {
+            // Fast retransmit (2+ SACKed) OR Early Retransmit (small flight <= 3 with >= 1 SACKed)
+            val sackedCount = java.lang.Long.bitCount(sackMask and 0xFFFFFFFFL)
+            val triggerFastRetx = sackedCount >= 2 || (inFlight.size <= 3 && sackedCount >= 1)
+            if (triggerFastRetx) {
                 val hole = inFlight[cumAck]
                 val addr = remoteAddr
                 val port = remotePort
                 if (hole != null && addr != null && port > 0) {
-                    val minGap = maxOf(15L, (srttMs * 0.5).toLong())
+                    val minGap = maxOf(12L, (srttMs * 0.45).toLong())
                     if (now - hole.lastSentMs >= minGap) {
                         sendRaw(hole.rawDatagram, addr, port)
                         hole.lastSentMs = now
@@ -615,16 +727,19 @@ class ReliableUdpChannel(
             }
         }
 
-        // AIMD cwnd growth
+        // AIMD cwnd growth (suppressed if queueing delay is already elevated)
         if (newlyAcked > 0) {
-            repeat(newlyAcked) {
-                cwnd = if (cwnd < ssthresh) cwnd + 1.0 else cwnd + (1.0 / maxOf(1.0, cwnd))
+            val queueingElevated = hasRttSample && (srttMs - minRttMs) > (DELAY_TRIM_THRESHOLD_MS * 0.7)
+            if (!queueingElevated) {
+                repeat(newlyAcked) {
+                    cwnd = if (cwnd < ssthresh) cwnd + 1.0 else cwnd + (1.0 / maxOf(1.0, cwnd))
+                }
+                cwnd = cwnd.coerceIn(MIN_CWND, MAX_CWND)
+                cwndAtomic.set(cwnd.toInt())
             }
-            cwnd = cwnd.coerceIn(MIN_CWND, MAX_CWND)
-            cwndAtomic.set(cwnd.toInt())
         }
 
-        flushSendWindowLocked()
+        flushSendWindowLocked(now)
         updatePendingBytesLocked()
     }
 

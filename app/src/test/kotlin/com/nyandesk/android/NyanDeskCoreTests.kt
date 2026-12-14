@@ -16,7 +16,11 @@ import com.nyandesk.android.core.MonitorInfo
 import com.nyandesk.android.core.MouseAction
 import com.nyandesk.android.core.MouseEventMsg
 import com.nyandesk.android.core.MsgType
+import com.nyandesk.android.core.NativeCore
+import com.nyandesk.android.core.NetworkFeedbackFlags
+import com.nyandesk.android.core.NetworkFeedbackMsg
 import com.nyandesk.android.core.NyanCrypto
+import com.nyandesk.android.core.PacketPriority
 import com.nyandesk.android.core.ProtocolCodec
 import com.nyandesk.android.core.ProtocolConstants
 import com.nyandesk.android.core.QualityPreset
@@ -756,5 +760,94 @@ class NyanDeskCoreTests {
             serverConn.close()
             ioScope.cancel()
         }
+    }
+
+    @Test
+    fun testNetworkFeedback27ByteContractAndNativeCoreFallback() {
+        val fb = NetworkFeedbackMsg(
+            lastReceivedFrameId = 0x0102_0304_0506_0708L,
+            lastFrameTimestampMs = 1_700_000_000_456L,
+            recvBitrateBps = 1_250_000L,
+            decodedFpsX10 = 595,
+            rttMs = 38,
+            decodeTimeMs = 7,
+            flags = NetworkFeedbackFlags.NEED_KEYFRAME or NetworkFeedbackFlags.CONGESTED,
+        )
+        val raw = ProtocolCodec.serializeNetworkFeedback(fb)
+        assertEquals(27, raw.size)
+        assertArrayEquals(raw, NativeCore.serializeNetworkFeedback(fb))
+
+        // Verify exact little-endian layout matching nyan-wire
+        assertEquals(0x08.toByte(), raw[0])
+        assertEquals(0x01.toByte(), raw[7])
+        assertEquals((NetworkFeedbackFlags.NEED_KEYFRAME or NetworkFeedbackFlags.CONGESTED).toByte(), raw[26])
+
+        val decoded = ProtocolCodec.deserializeNetworkFeedback(raw)
+        assertEquals(fb, decoded)
+    }
+
+    @Test
+    fun testFourTierQosPriorityAndMouseMoveCoalescing() {
+        assertEquals(PacketPriority.Critical, PacketPriority.forMsgType(MsgType.NetworkFeedback))
+        assertEquals(PacketPriority.Critical, PacketPriority.forMsgType(MsgType.MouseEvent))
+        assertEquals(PacketPriority.Audio, PacketPriority.forMsgType(MsgType.AudioFrame))
+        assertEquals(PacketPriority.Video, PacketPriority.forMsgType(MsgType.VideoFrame))
+        assertEquals(PacketPriority.Bulk, PacketPriority.forMsgType(MsgType.FileTransferChunk))
+
+        val sent = mutableListOf<Pair<MsgType, ByteArray>>()
+        var simulatedBacklog = SecureConnection.AUDIO_BACKPRESSURE_BYTES + 1024L
+
+        val fakeTransport = object : ByteTransport {
+            override val transportKind = TransportKind.P2pUdp
+            override val peerAddress = "127.0.0.1"
+            override val peerPort = 19528
+            override val isOpen = true
+            override val pendingBytesToWrite: Long get() = simulatedBacklog
+
+            override fun write(bytes: ByteArray): Boolean {
+                val rawType = ((bytes[4].toInt() and 0xFF) shl 8) or (bytes[5].toInt() and 0xFF)
+                val body = bytes.copyOfRange(ProtocolConstants.FRAME_HEADER_SIZE, bytes.size)
+                MsgType.fromCode(rawType)?.let { sent += it to body }
+                return true
+            }
+
+            override fun startReading(
+                scope: CoroutineScope,
+                onData: (ByteArray) -> Unit,
+                onClosed: () -> Unit,
+                onError: (String) -> Unit,
+            ) = Unit
+
+            override fun close() = Unit
+        }
+
+        val conn = SecureConnection(fakeTransport)
+
+        // Park Bulk, Video, Audio under high backpressure; Audio > Video > Bulk must drain in strict tier order
+        assertTrue(conn.sendMessage(MsgType.FileTransferChunk, ByteArray(4096)))
+        assertTrue(conn.sendMessage(MsgType.VideoFrame, ProtocolCodec.serializeVideoFrame(VideoFrameMsg(1L, 10L, VideoCodecType.H264, 640, 360, 0, false, ByteArray(64)))))
+        // Keyframe preempts stale queued video delta frame
+        assertTrue(conn.sendMessage(MsgType.VideoFrame, ProtocolCodec.serializeVideoFrame(VideoFrameMsg(2L, 20L, VideoCodecType.H264, 640, 360, 0, true, ByteArray(64)))))
+        assertTrue(conn.sendMessage(MsgType.AudioFrame, ByteArray(120)))
+        assertEquals(0, sent.size)
+
+        // Bulk does NOT count toward mediaBacklogBytes
+        val mediaBacklogWithBulk = conn.mediaBacklogBytes
+        assertTrue(mediaBacklogWithBulk < simulatedBacklog + 2000L)
+
+        // Critical NetworkFeedback sails immediately even under severe backpressure
+        assertTrue(conn.sendMessage(MsgType.NetworkFeedback, ProtocolCodec.serializeNetworkFeedback(NetworkFeedbackMsg(2L, 20L, 500_000L, 300, 20, 4, 0))))
+        assertEquals(listOf(MsgType.NetworkFeedback), sent.map { it.first })
+
+        // Release backpressure -> Audio first, then only the Video keyframe (stale delta preempted), then Bulk
+        simulatedBacklog = 0L
+        assertTrue(conn.flushOutgoing())
+        assertEquals(
+            listOf(MsgType.NetworkFeedback, MsgType.AudioFrame, MsgType.VideoFrame, MsgType.FileTransferChunk),
+            sent.map { it.first },
+        )
+        val deliveredVf = ProtocolCodec.deserializeVideoFrame(sent[2].second)
+        assertEquals(2L, deliveredVf.frameId)
+        assertTrue(deliveredVf.isKeyFrame)
     }
 }

@@ -5,15 +5,24 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import com.nyandesk.android.core.VideoFrameMsg
 import com.nyandesk.android.core.WireReader
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.Inflater
 
 /**
- * Tile-Delta video decoder compatible with `Nyan-Desk/src/codec/TileDeltaCodec.cpp`.
+ * Tile-Delta video decoder compatible with `Nyan-Desk-Core/crates/nyan-codec/src/tile_delta.rs`.
  * Supports both JPEG tiles (format=0) and Qt `qCompress` zlib BGRA tiles (format=1).
+ *
+ * Uses double-buffered display snapshots + reusable ARGB scratch buffer to avoid allocating
+ * multi-megabyte `Bitmap` objects on every frame while still emitting distinct references
+ * for `StateFlow<Bitmap?>` recomposition.
  */
 class TileDeltaDecoder {
     companion object {
@@ -48,29 +57,52 @@ class TileDeltaDecoder {
     }
 
     private var backingBitmap: Bitmap? = null
-    private var canvas: Canvas? = null
+    private var backingCanvas: Canvas? = null
+    private val displayBuffers = arrayOfNulls<Bitmap>(2)
+    private val displayCanvases = arrayOfNulls<Canvas>(2)
+    private var displayFlip = 0
+    private var argbScratch = IntArray(0)
     private val paint = Paint().apply { isFilterBitmap = false }
+    private val ewmaDecodeMs = AtomicInteger(0)
+    private val _revision = MutableStateFlow(0L)
+
+    val averageDecodeTimeMs: Int get() = ewmaDecodeMs.get()
+    val revision: StateFlow<Long> = _revision.asStateFlow()
+
+    @Synchronized
+    fun draw(canvas: Canvas) {
+        val bmp = backingBitmap ?: return
+        if (bmp.isRecycled) return
+        canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), paint)
+    }
 
     @Synchronized
     fun decode(frame: VideoFrameMsg): Bitmap? {
         if (frame.width <= 0 || frame.height <= 0 || frame.payload.isEmpty()) return null
 
+        val startNs = System.nanoTime()
         val reader = WireReader(frame.payload)
         val flags = runCatching { reader.readU8() }.getOrNull() ?: return null
         val rectCount = runCatching { reader.readU16() }.getOrNull() ?: return null
 
         var bmp = backingBitmap
         if (bmp == null || bmp.width != frame.width || bmp.height != frame.height || bmp.isRecycled) {
-            bmp?.recycle()
+            recycleBuffersLocked()
             bmp = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
             bmp.eraseColor(Color.BLACK)
             backingBitmap = bmp
-            canvas = Canvas(bmp)
+            backingCanvas = Canvas(bmp)
+            for (idx in 0..1) {
+                val snap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+                displayBuffers[idx] = snap
+                displayCanvases[idx] = Canvas(snap)
+            }
+            displayFlip = 0
         } else if ((flags and 1) != 0 && rectCount == 0) {
             bmp.eraseColor(Color.BLACK)
         }
 
-        val c = canvas ?: return null
+        val c = backingCanvas ?: return null
         for (i in 0 until rectCount) {
             val x = runCatching { reader.readU16() }.getOrNull() ?: return null
             val y = runCatching { reader.readU16() }.getOrNull() ?: return null
@@ -80,6 +112,7 @@ class TileDeltaDecoder {
             val tileBytes = runCatching { reader.readBytes() }.getOrNull() ?: return null
 
             if (w <= 0 || h <= 0 || tileBytes.isEmpty()) continue
+            if (x + w > frame.width || y + h > frame.height) continue
 
             when (fmt) {
                 TILE_JPEG -> {
@@ -94,29 +127,50 @@ class TileDeltaDecoder {
                     val raw = qUncompress(tileBytes)
                     val pixelCount = w * h
                     if (raw != null && raw.size >= pixelCount * 4) {
-                        val argb = IntArray(pixelCount)
+                        if (argbScratch.size < pixelCount) {
+                            argbScratch = IntArray(pixelCount)
+                        }
                         var src = 0
                         for (p in 0 until pixelCount) {
                             val b = raw[src++].toInt() and 0xFF
                             val g = raw[src++].toInt() and 0xFF
                             val r = raw[src++].toInt() and 0xFF
                             src++ // alpha (Windows RGB32 is opaque)
-                            argb[p] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                            argbScratch[p] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                         }
-                        bmp.setPixels(argb, 0, w, x, y, w, h)
+                        bmp.setPixels(argbScratch, 0, w, x, y, w, h)
                     }
                 }
             }
         }
 
-        // Return an immutable snapshot copy for safe Compose UI rendering
-        return bmp.copy(Bitmap.Config.ARGB_8888, false)
+        val slot = displayFlip
+        displayFlip = 1 - displayFlip
+        val targetSnap = displayBuffers[slot] ?: return null
+        displayCanvases[slot]?.drawBitmap(bmp, 0f, 0f, paint)
+
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceIn(0, 500)
+        val prev = ewmaDecodeMs.get()
+        ewmaDecodeMs.set(if (prev == 0) elapsedMs else ((prev * 3 + elapsedMs) / 4))
+        _revision.value = _revision.value + 1L
+        return targetSnap
     }
 
     @Synchronized
     fun reset() {
+        recycleBuffersLocked()
+        argbScratch = IntArray(0)
+        ewmaDecodeMs.set(0)
+    }
+
+    private fun recycleBuffersLocked() {
         backingBitmap?.recycle()
         backingBitmap = null
-        canvas = null
+        backingCanvas = null
+        for (idx in 0..1) {
+            displayBuffers[idx]?.recycle()
+            displayBuffers[idx] = null
+            displayCanvases[idx] = null
+        }
     }
 }

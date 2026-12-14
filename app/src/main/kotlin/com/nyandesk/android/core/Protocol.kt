@@ -29,6 +29,7 @@ enum class MsgType(val code: Int) {
     SwitchMonitor(0x0104),
     RequestKeyframe(0x0105),
     Disconnect(0x0106),
+    NetworkFeedback(0x0107),
 
     // Media
     VideoFrame(0x0200),
@@ -58,25 +59,35 @@ enum class MsgType(val code: Int) {
 }
 
 enum class PacketPriority(val level: Int) {
-    Critical(0), // Handshake, Ping/Pong, Input, Control
-    Media(1),    // Audio, Video, Config, Clipboard
-    Bulk(2);     // File browsing & streaming chunks
+    Critical(0), // Handshake, Ping/Pong, Feedback, Input, Control
+    Audio(1),    // AudioFrame (voice/desktop audio never blocked by video burst)
+    Video(2),    // VideoFrame
+    Bulk(3);     // Clipboard & File browsing/streaming chunks
 
     companion object {
+        const val TIER_COUNT: Int = 4
+
         fun forMsgType(type: MsgType): PacketPriority = when (type) {
             MsgType.ServerHello,
             MsgType.ClientHello,
             MsgType.AuthResult,
             MsgType.Ping,
             MsgType.Pong,
+            MsgType.SessionConfig,
+            MsgType.MonitorList,
             MsgType.SwitchMonitor,
             MsgType.RequestKeyframe,
             MsgType.Disconnect,
+            MsgType.NetworkFeedback,
             MsgType.MouseEvent,
             MsgType.KeyEvent,
             MsgType.SpecialAction,
             -> Critical
 
+            MsgType.AudioFrame -> Audio
+            MsgType.VideoFrame -> Video
+
+            MsgType.ClipboardText,
             MsgType.FileListRequest,
             MsgType.FileListResponse,
             MsgType.FileMkdirRequest,
@@ -87,11 +98,25 @@ enum class PacketPriority(val level: Int) {
             MsgType.FileTransferComplete,
             MsgType.FileTransferCancel,
             -> Bulk
-
-            else -> Media
         }
     }
 }
+
+object NetworkFeedbackFlags {
+    const val NEED_KEYFRAME: Int = 0x01
+    const val DECODER_SLOW: Int = 0x02
+    const val CONGESTED: Int = 0x04
+}
+
+data class NetworkFeedbackMsg(
+    val lastReceivedFrameId: Long = 0L,
+    val lastFrameTimestampMs: Long = 0L,
+    val recvBitrateBps: Long = 0L,
+    val decodedFpsX10: Int = 0,
+    val rttMs: Int = 0,
+    val decodeTimeMs: Int = 0,
+    val flags: Int = 0,
+)
 
 enum class VideoCodecType(val code: Int, val label: String) {
     TileDelta(0, "Tile-Delta"),
@@ -557,6 +582,29 @@ object ProtocolCodec {
     fun deserializePong(data: ByteArray): Long {
         val r = WireReader(data)
         return r.readI64()
+    }
+
+    fun serializeNetworkFeedback(msg: NetworkFeedbackMsg): ByteArray = WireWriter(27)
+        .writeU64(msg.lastReceivedFrameId)
+        .writeI64(msg.lastFrameTimestampMs)
+        .writeU32(msg.recvBitrateBps.coerceIn(0L, 0xFFFF_FFFFL))
+        .writeU16(msg.decodedFpsX10.coerceIn(0, 0xFFFF))
+        .writeU16(msg.rttMs.coerceIn(0, 0xFFFF))
+        .writeU16(msg.decodeTimeMs.coerceIn(0, 0xFFFF))
+        .writeU8(msg.flags and 0xFF)
+        .toByteArray()
+
+    fun deserializeNetworkFeedback(data: ByteArray): NetworkFeedbackMsg {
+        val r = WireReader(data)
+        return NetworkFeedbackMsg(
+            lastReceivedFrameId = r.readU64(),
+            lastFrameTimestampMs = r.readI64(),
+            recvBitrateBps = r.readU32(),
+            decodedFpsX10 = r.readU16(),
+            rttMs = r.readU16(),
+            decodeTimeMs = r.readU16(),
+            flags = r.readU8(),
+        )
     }
 
     fun serializeSwitchMonitor(index: Int): ByteArray = WireWriter(4).writeI32(index).toByteArray()

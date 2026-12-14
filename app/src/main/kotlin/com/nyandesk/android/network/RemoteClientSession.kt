@@ -13,6 +13,9 @@ import com.nyandesk.android.core.MonitorInfo
 import com.nyandesk.android.core.MouseAction
 import com.nyandesk.android.core.MouseEventMsg
 import com.nyandesk.android.core.MsgType
+import com.nyandesk.android.core.NativeCore
+import com.nyandesk.android.core.NetworkFeedbackFlags
+import com.nyandesk.android.core.NetworkFeedbackMsg
 import com.nyandesk.android.core.NyanCrypto
 import com.nyandesk.android.core.ProtocolCodec
 import com.nyandesk.android.core.ProtocolConstants
@@ -109,6 +112,7 @@ class RemoteClientSession(
     private var fileForwardJob: Job? = null
     private var connectJob: Job? = null
     private var pingJob: Job? = null
+    private var feedbackJob: Job? = null
     private var statsJob: Job? = null
 
     private var ecdh: EcdhP256KeyPair? = null
@@ -124,6 +128,18 @@ class RemoteClientSession(
     private var authenticated = false
 
     private val framesThisSecond = AtomicInteger(0)
+    private val framesInFeedbackWindow = AtomicInteger(0)
+    private val needKeyframeFlag = AtomicBoolean(false)
+    @Volatile
+    private var lastReceivedFrameId = 0L
+    @Volatile
+    private var lastFrameTimestampMs = 0L
+    @Volatile
+    private var lastFeedbackRxBytes = 0L
+    @Volatile
+    private var lastFeedbackTimeMs = 0L
+    @Volatile
+    private var lastMouseMoveSentMs = 0L
     @Volatile
     private var lastRttMs = 0
     @Volatile
@@ -236,6 +252,8 @@ class RemoteClientSession(
         connectJob = null
         pingJob?.cancel()
         pingJob = null
+        feedbackJob?.cancel()
+        feedbackJob = null
         statsJob?.cancel()
         statsJob = null
         fileForwardJob?.cancel()
@@ -307,6 +325,7 @@ class RemoteClientSession(
 
     fun requestKeyframe() {
         if (!authenticated) return
+        needKeyframeFlag.set(true)
         scope.launch {
             connection?.sendMessage(MsgType.RequestKeyframe)
         }
@@ -314,6 +333,11 @@ class RemoteClientSession(
 
     fun sendMouse(action: MouseAction, normX: Double, normY: Double, wheelDelta: Int = 0) {
         if (!authenticated || !_uiState.value.permissions.allowInput) return
+        if (action == MouseAction.Move) {
+            val now = System.currentTimeMillis()
+            if (now - lastMouseMoveSentMs < MOUSE_MOVE_THROTTLE_MS) return
+            lastMouseMoveSentMs = now
+        }
         val msg = MouseEventMsg(
             action = action,
             normX = normX.coerceIn(0.0, 1.0),
@@ -448,6 +472,7 @@ class RemoteClientSession(
                 val wasAuth = authenticated
                 authenticated = false
                 pingJob?.cancel()
+                feedbackJob?.cancel()
                 statsJob?.cancel()
                 audioEngine.stop()
                 if (!manualDisconnect.get()) {
@@ -663,6 +688,12 @@ class RemoteClientSession(
 
         authenticated = true
         lastRxBytes = conn.totalBytesReceived
+        lastFeedbackRxBytes = conn.totalBytesReceived
+        lastFeedbackTimeMs = System.currentTimeMillis()
+        lastReceivedFrameId = 0L
+        lastFrameTimestampMs = 0L
+        framesInFeedbackWindow.set(0)
+        needKeyframeFlag.set(false)
         _uiState.value = _uiState.value.copy(
             phase = SessionPhase.Connected,
             statusText = "已安全连接 (${conn.transportLabel})",
@@ -678,6 +709,8 @@ class RemoteClientSession(
 
     private fun handleVideoFrame(payload: ByteArray) {
         val vf = runCatching { ProtocolCodec.deserializeVideoFrame(payload) }.getOrNull() ?: return
+        lastReceivedFrameId = vf.frameId
+        lastFrameTimestampMs = vf.timestampMs
         lastVideoW = vf.width
         lastVideoH = vf.height
         lastCodecName = vf.codec.label
@@ -690,6 +723,7 @@ class RemoteClientSession(
             VideoCodecType.H264 -> {
                 if (h264Decoder.decode(vf)) {
                     framesThisSecond.incrementAndGet()
+                    framesInFeedbackWindow.incrementAndGet()
                 }
             }
 
@@ -697,6 +731,7 @@ class RemoteClientSession(
                 val bmp = tileDecoder.decode(vf)
                 if (bmp != null) {
                     framesThisSecond.incrementAndGet()
+                    framesInFeedbackWindow.incrementAndGet()
                     _tileBitmap.value = bmp
                 }
             }
@@ -735,7 +770,59 @@ class RemoteClientSession(
         pingJob = scope.launch {
             while (isActive && authenticated) {
                 connection?.sendMessage(MsgType.Ping, ProtocolCodec.serializePing(System.currentTimeMillis(), lastRttMs))
-                delay(2000)
+                delay(1000)
+            }
+        }
+
+        feedbackJob?.cancel()
+        feedbackJob = scope.launch {
+            while (isActive && authenticated) {
+                delay(200)
+                val conn = connection ?: break
+                val frameId = lastReceivedFrameId
+                if (frameId <= 0L) continue
+
+                val now = System.currentTimeMillis()
+                val elapsedMs = (now - lastFeedbackTimeMs).coerceAtLeast(50L)
+                lastFeedbackTimeMs = now
+
+                val rxNow = conn.totalBytesReceived
+                val rxDelta = (rxNow - lastFeedbackRxBytes).coerceAtLeast(0L)
+                lastFeedbackRxBytes = rxNow
+                val recvBitrateBps = (rxDelta * 8000L) / elapsedMs
+
+                val decodedFrames = framesInFeedbackWindow.getAndSet(0)
+                val decodedFpsX10 = ((decodedFrames * 10_000L) / elapsedMs).toInt().coerceIn(0, 0xFFFF)
+
+                val udpRtt = conn.udpChannelOrNull()?.estimatedRttMs ?: 0
+                val rtt = if (lastRttMs > 0) lastRttMs else udpRtt
+                val decodeMs = if (_uiState.value.activeVideoCodec == VideoCodecType.H264) {
+                    h264Decoder.averageDecodeTimeMs
+                } else {
+                    tileDecoder.averageDecodeTimeMs
+                }
+
+                var flags = 0
+                if (needKeyframeFlag.getAndSet(false)) {
+                    flags = flags or NetworkFeedbackFlags.NEED_KEYFRAME
+                }
+                if (decodeMs > 24) {
+                    flags = flags or NetworkFeedbackFlags.DECODER_SLOW
+                }
+                if (conn.mediaBacklogBytes > 128L * 1024L) {
+                    flags = flags or NetworkFeedbackFlags.CONGESTED
+                }
+
+                val fb = NetworkFeedbackMsg(
+                    lastReceivedFrameId = frameId,
+                    lastFrameTimestampMs = lastFrameTimestampMs,
+                    recvBitrateBps = recvBitrateBps,
+                    decodedFpsX10 = decodedFpsX10,
+                    rttMs = rtt.coerceIn(0, 0xFFFF),
+                    decodeTimeMs = decodeMs.coerceIn(0, 0xFFFF),
+                    flags = flags,
+                )
+                conn.sendMessage(MsgType.NetworkFeedback, NativeCore.serializeNetworkFeedback(fb))
             }
         }
 
@@ -772,5 +859,9 @@ class RemoteClientSession(
             statusText = message,
             errorText = message,
         )
+    }
+
+    companion object {
+        private const val MOUSE_MOVE_THROTTLE_MS: Long = 14L // ~70 Hz move cap
     }
 }

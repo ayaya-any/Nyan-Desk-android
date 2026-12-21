@@ -59,12 +59,13 @@ data class RemoteBrowserState(
 
 /**
  * Controller-side file browser and SHA-256 verified bidirectional file transfer manager
- * compatible with `Nyan-Desk/src/transfer/FileTransferManager.cpp`.
+ * compatible with `Nyan-Desk-Core/crates/nyan-transport/src/file_transfer.rs`.
  */
 class RemoteFileController(
     private val context: Context,
     private val scope: CoroutineScope,
     private val sendMessage: (MsgType, ByteArray) -> Boolean,
+    private val pendingBytesProvider: () -> Long = { 0L },
 ) {
     private val _state = MutableStateFlow(RemoteBrowserState())
     val state: StateFlow<RemoteBrowserState> = _state.asStateFlow()
@@ -333,6 +334,12 @@ class RemoteFileController(
         var offset = 0L
         try {
             while (scope.isActive) {
+                // Respect transport bulk backpressure so slow mobile/relay links never OOM JVM heap
+                // or report fake 100% completion while megabytes remain unsent in SecureConnection.
+                while (scope.isActive && pendingBytesProvider() >= 256L * 1024L) {
+                    delay(15)
+                }
+                if (!scope.isActive) break
                 val n = up.inputStream.read(buf)
                 if (n < 0) break
                 if (n == 0) continue

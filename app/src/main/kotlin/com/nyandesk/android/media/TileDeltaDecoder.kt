@@ -164,11 +164,13 @@ class TileDeltaDecoder {
     }
 
     private fun recycleBuffersLocked() {
+        // backingBitmap is private to TileDeltaDecoder (never exposed to Compose/RenderThread),
+        // whereas displayBuffers are emitted via StateFlow and may still be drawn by HWUI.
+        // Drop references to displayBuffers without calling recycle() so GC reclaims them safely.
         backingBitmap?.recycle()
         backingBitmap = null
         backingCanvas = null
         for (idx in 0..1) {
-            displayBuffers[idx]?.recycle()
             displayBuffers[idx] = null
             displayCanvases[idx] = null
         }

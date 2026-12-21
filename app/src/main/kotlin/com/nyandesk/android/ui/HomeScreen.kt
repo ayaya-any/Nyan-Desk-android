@@ -1208,10 +1208,22 @@ private fun SettingsTab(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    FilterChip(
+                        selected = controlPrefs.autoSelectCodec,
+                        onClick = { onSaveControlPrefs(controlPrefs.copy(autoSelectCodec = true)) },
+                        label = { Text("自动优选") },
+                    )
                     VideoCodecType.entries.forEach { codec ->
                         FilterChip(
-                            selected = controlPrefs.preferredCodec == codec,
-                            onClick = { onSaveControlPrefs(controlPrefs.copy(preferredCodec = codec)) },
+                            selected = !controlPrefs.autoSelectCodec && controlPrefs.preferredCodec == codec,
+                            onClick = {
+                                onSaveControlPrefs(
+                                    controlPrefs.copy(
+                                        preferredCodec = codec,
+                                        autoSelectCodec = false,
+                                    ),
+                                )
+                            },
                             label = { Text(codec.label) },
                         )
                     }

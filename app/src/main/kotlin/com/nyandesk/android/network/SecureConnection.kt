@@ -41,6 +41,23 @@ class SecureConnection(
     private var activeScope: CoroutineScope? = null
     private val transportGeneration = AtomicLong(1L)
 
+    private class DrainingTransportState(
+        val gen: Long,
+        val encrypted: Boolean,
+        val cipher: Aes256GcmCipher?,
+        var seq: Long,
+        var buf: ByteArray,
+        var readPos: Int,
+        var writePos: Int,
+        val deadlineMs: Long,
+        @Volatile var active: Boolean = true,
+    ) {
+        val lock = Any()
+    }
+
+    @Volatile
+    private var drainingState: DrainingTransportState? = null
+
     @Volatile
     private var customTransportLabel: String? = initialTransportLabel
     @Volatile
@@ -329,22 +346,40 @@ class SecureConnection(
         target.startReading(
             scope = scope,
             onData = { chunk ->
-                if (transportGeneration.get() != gen) return@startReading
                 val onMsg = onMessageCb ?: return@startReading
+                if (transportGeneration.get() != gen) {
+                    val ds = drainingState
+                    if (ds != null && ds.gen == gen && ds.active && System.currentTimeMillis() < ds.deadlineMs) {
+                        processDrainingBytes(ds, chunk, onMsg)
+                    }
+                    return@startReading
+                }
                 val onErr = onErrorCb ?: return@startReading
                 synchronized(recvLock) {
-                    if (transportGeneration.get() != gen) return@synchronized
+                    if (transportGeneration.get() != gen) {
+                        val ds = drainingState
+                        if (ds != null && ds.gen == gen && ds.active && System.currentTimeMillis() < ds.deadlineMs) {
+                            processDrainingBytes(ds, chunk, onMsg)
+                        }
+                        return@synchronized
+                    }
                     processIncomingBytes(chunk, onMsg, onErr)
                 }
             },
             onClosed = {
                 if (transportGeneration.get() == gen) {
                     onDisconnectedCb?.invoke()
+                } else {
+                    val ds = drainingState
+                    if (ds != null && ds.gen == gen) ds.active = false
                 }
             },
             onError = { err ->
                 if (transportGeneration.get() == gen) {
                     onErrorCb?.invoke(err)
+                } else {
+                    val ds = drainingState
+                    if (ds != null && ds.gen == gen) ds.active = false
                 }
             },
         )
@@ -352,8 +387,8 @@ class SecureConnection(
 
     /**
      * Atomically hot-swaps the active encrypted transport (e.g., Relay TCP -> authenticated P2P
-     * UDP or P2P TCP) using generation-tagged callbacks so retiring the previous Relay socket
-     * never disconnects the active session.
+     * UDP or P2P TCP) using Make-Before-Break old-transport draining (500ms) so in-flight Relay
+     * control/file frames are never dropped and retiring the old Relay socket never disconnects.
      */
     fun hotSwapTransport(
         newTransport: ByteTransport,
@@ -366,11 +401,32 @@ class SecureConnection(
     ): Boolean {
         val scope = activeScope ?: return false
         val oldTransport = transport
-        val nextGen = transportGeneration.incrementAndGet()
+        val oldGen: Long
+        val nextGen: Long
+        val oldDrainer: DrainingTransportState
 
         // Lock order is strictly recvLock -> writeLock to match processIncomingBytes -> sendMessage.
         synchronized(recvLock) {
             synchronized(writeLock) {
+                oldGen = transportGeneration.get()
+                val unread = (recvWritePos - recvReadPos).coerceAtLeast(0)
+                val leftoverBuf = ByteArray(maxOf(65536, unread))
+                if (unread > 0) {
+                    System.arraycopy(recvBuf, recvReadPos, leftoverBuf, 0, unread)
+                }
+                oldDrainer = DrainingTransportState(
+                    gen = oldGen,
+                    encrypted = encrypted,
+                    cipher = recvCipher,
+                    seq = recvSeq,
+                    buf = leftoverBuf,
+                    readPos = 0,
+                    writePos = unread,
+                    deadlineMs = System.currentTimeMillis() + 500L,
+                )
+                drainingState = oldDrainer
+                nextGen = transportGeneration.incrementAndGet()
+
                 (oldTransport as? ReliableUdpChannel)?.setMediaDatagramCallback(null)
                 synchronized(mediaReassemblerLock) {
                     mediaReassembler.reset()
@@ -387,6 +443,13 @@ class SecureConnection(
                 if (newTransport !is ReliableUdpChannel) {
                     udpMediaDatagramsEnabled = false
                 }
+            }
+        }
+
+        // Process any complete frames already sitting in the old transport's buffer before swap.
+        onMessageCb?.let { cb ->
+            if (oldDrainer.writePos > oldDrainer.readPos) {
+                processDrainingBytes(oldDrainer, ByteArray(0), cb)
             }
         }
 
@@ -411,12 +474,82 @@ class SecureConnection(
         // Flush any queued frames over the new P2P transport immediately
         drainOutgoingQueues(forceAll = false)
 
-        // Gracefully retire old Relay socket after 150ms so buffered bytes flush cleanly
+        // Make-Before-Break: stop draining old Relay after 550ms and close socket after 1500ms
+        // so the slower peer finishes NYUP + hot-swap before seeing TCP FIN on Relay.
         scope.launch(Dispatchers.IO) {
-            delay(150)
+            delay(550)
+            oldDrainer.active = false
+            if (drainingState === oldDrainer) drainingState = null
+            delay(950)
             runCatching { oldTransport.close() }
         }
         return true
+    }
+
+    private fun processDrainingBytes(
+        ds: DrainingTransportState,
+        chunk: ByteArray,
+        onMessage: (MsgType, ByteArray) -> Unit,
+    ) {
+        synchronized(ds.lock) {
+            if (!ds.active) return
+            if (chunk.isNotEmpty()) {
+                bytesReceived.addAndGet(chunk.size.toLong())
+                val unread = ds.writePos - ds.readPos
+                if (ds.readPos > 0 && (ds.buf.size - ds.writePos < chunk.size || ds.readPos > ds.buf.size / 2)) {
+                    if (unread > 0) System.arraycopy(ds.buf, ds.readPos, ds.buf, 0, unread)
+                    ds.readPos = 0
+                    ds.writePos = unread
+                }
+                val required = ds.writePos + chunk.size
+                if (required > ds.buf.size) {
+                    val grown = ByteArray(maxOf(ds.buf.size * 2, required))
+                    if (unread > 0) System.arraycopy(ds.buf, ds.readPos, grown, 0, unread)
+                    ds.buf = grown
+                    ds.readPos = 0
+                    ds.writePos = unread
+                }
+                System.arraycopy(chunk, 0, ds.buf, ds.writePos, chunk.size)
+                ds.writePos += chunk.size
+            }
+
+            while (ds.active && ds.writePos - ds.readPos >= ProtocolConstants.FRAME_HEADER_SIZE) {
+                val magic = readIntBE(ds.buf, ds.readPos)
+                val rawType = readUShortBE(ds.buf, ds.readPos + 4)
+                val bodyLen = readIntBE(ds.buf, ds.readPos + 6)
+                if (magic != ProtocolConstants.FRAME_MAGIC || bodyLen < 0 || bodyLen > MAX_WIRE_FRAME_BODY_SIZE) {
+                    ds.active = false
+                    return
+                }
+                val totalLen = ProtocolConstants.FRAME_HEADER_SIZE + bodyLen
+                if (ds.writePos - ds.readPos < totalLen) break
+
+                val bodyStart = ds.readPos + ProtocolConstants.FRAME_HEADER_SIZE
+                val body = ds.buf.copyOfRange(bodyStart, bodyStart + bodyLen)
+                ds.readPos += totalLen
+
+                val plaintext = if (ds.encrypted) {
+                    val seq = ds.seq++
+                    val cipher = ds.cipher ?: run {
+                        ds.active = false
+                        return
+                    }
+                    try {
+                        cipher.decrypt(seq, buildAad(rawType, seq), body)
+                    } catch (_: Exception) {
+                        ds.active = false
+                        return
+                    }
+                } else {
+                    body
+                }
+
+                val msgType = MsgType.fromCode(rawType)
+                if (msgType != null) {
+                    onMessage(msgType, plaintext)
+                }
+            }
+        }
     }
 
     private fun processIncomingMediaDatagram(

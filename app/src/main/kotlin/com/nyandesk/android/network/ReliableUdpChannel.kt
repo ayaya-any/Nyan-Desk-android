@@ -451,13 +451,17 @@ class ReliableUdpChannel(
 
     private data class InFlightPacket(
         val seq: Long,
-        val rawDatagram: ByteArray,
+        val payload: ByteArray,
         val firstSentMs: Long,
         var lastSentMs: Long,
         var retries: Int = 0,
+        var sacked: Boolean = false,
     )
 
     private val stateLock = Any()
+    // Serializes bufferedPreAttachData replay in startReading() against live recvJob delivery
+    // so stream chunks never overtake pre-attached hot-upgrade bytes.
+    private val deliveryLock = Any()
     private val closed = AtomicBoolean(false)
 
     @Volatile
@@ -476,6 +480,7 @@ class ReliableUdpChannel(
     private var nextSendSeq: Long = 1L
     private var sendUnackedBase: Long = 1L
     private var expectedRecvSeq: Long = 1L
+    @Volatile
     private var lastPeerActivityMs: Long = 0L
 
     // RFC 6298 EWMA RTT/RTO + windowed minRTT + delay-aware cwnd + token-bucket pacing
@@ -593,12 +598,13 @@ class ReliableUdpChannel(
                 val port = remotePort
                 if (gotPeerPunch && peer != null && port > 0) {
                     sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), peer, port)
+                    sendRaw(punchPkt, peer, port)
                 }
                 delay(60)
             }
         }
 
-        val ok = try {
+        var ok = try {
             withTimeout(timeoutMs.coerceAtLeast(600).toLong()) {
                 punched.await()
             }
@@ -606,6 +612,14 @@ class ReliableUdpChannel(
             false
         } finally {
             punchSenderJob.cancel()
+        }
+
+        if (!ok && gotPeerPunch && remoteAddr != null && remotePort > 0 && !closed.get()) {
+            val now = System.currentTimeMillis()
+            established = true
+            lastPeerActivityMs = now
+            lastPacingRefillMs = now
+            ok = true
         }
 
         if (ok) {
@@ -671,8 +685,10 @@ class ReliableUdpChannel(
                     raw += pubEp
                 }
             }
-            if (!(bothSymmetric && pubEp != null)) {
-                raw += parseEndpoints(curLocals)
+            for (ep in parseEndpoints(curLocals)) {
+                if (!(bothSymmetric && pubEp != null) || LanDiscovery.isGlobalUnicastIpv6(ep.address)) {
+                    raw += ep
+                }
             }
             return if (strategy == PunchStrategy.Ipv6First) {
                 raw.sortedBy { priorityBucket(it.address) }
@@ -712,6 +728,15 @@ class ReliableUdpChannel(
             val punchPkt = buildPacket(PKT_PUNCH, 0, 0, 0, tokenBytes)
             if (strategy == PunchStrategy.BirthdaySpray) {
                 while (isActive && !established && !closed.get()) {
+                    val lockedPeer = remoteAddr
+                    val lockedPort = remotePort
+                    if (gotPeerPunch && lockedPeer != null && lockedPort > 0) {
+                        // Once peer endpoint is locked, converge immediately without spraying 256 random ports.
+                        sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), lockedPeer, lockedPort)
+                        sendRaw(punchPkt, lockedPeer, lockedPort)
+                        delay(60)
+                        continue
+                    }
                     val pubEp = synchronized(targetsLock) {
                         if (curPubV4.isNotBlank()) parseEndpoints(listOf(curPubV4)).firstOrNull() else null
                     }
@@ -725,15 +750,15 @@ class ReliableUdpChannel(
                         )
                     }
                     for (ep in directExtras) {
-                        if (established || closed.get()) break
+                        if (established || gotPeerPunch || closed.get()) break
                         sendRaw(punchPkt, ep.address, ep.port)
                     }
-                    if (pubEp != null) {
+                    if (pubEp != null && !gotPeerPunch) {
                         if (sprayedPorts.size > 60_000) sprayedPorts.clear()
                         val ports = generateBirthdayPorts(pubEp.port, birthdaySprayPorts, sprayedPorts)
                         var sent = 0
                         for (p in ports) {
-                            if (established || closed.get()) break
+                            if (established || gotPeerPunch || closed.get()) break
                             sendRaw(punchPkt, pubEp.address, p)
                             sent++
                             if (sent % 16 == 0) delay(15)
@@ -743,8 +768,11 @@ class ReliableUdpChannel(
                     val port = remotePort
                     if (gotPeerPunch && peer != null && port > 0) {
                         sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), peer, port)
+                        sendRaw(punchPkt, peer, port)
+                        delay(60)
+                    } else {
+                        delay(300)
                     }
-                    delay(300)
                 }
             } else {
                 val intervalMs = if (strategy == PunchStrategy.PortPredict) 110L else 60L
@@ -759,19 +787,28 @@ class ReliableUdpChannel(
                     val port = remotePort
                     if (gotPeerPunch && peer != null && port > 0) {
                         sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), peer, port)
+                        sendRaw(punchPkt, peer, port)
                     }
                     delay(intervalMs)
                 }
             }
         }
 
-        val ok = try {
+        var ok = try {
             withTimeout(timeoutMs.coerceAtLeast(1000).toLong()) { punched.await() }
         } catch (_: Exception) {
             false
         } finally {
             senderJob.cancel()
             trickleJob?.cancel()
+        }
+
+        if (!ok && gotPeerPunch && remoteAddr != null && remotePort > 0 && !closed.get()) {
+            val now = System.currentTimeMillis()
+            established = true
+            lastPeerActivityMs = now
+            lastPacingRefillMs = now
+            ok = true
         }
 
         if (ok) {
@@ -893,16 +930,20 @@ class ReliableUdpChannel(
         onClosed: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        val backlog = mutableListOf<ByteArray>()
-        synchronized(stateLock) {
-            dataCallback = onData
-            closedCallback = onClosed
-            while (bufferedPreAttachData.isNotEmpty()) {
-                backlog += bufferedPreAttachData.removeFirst()
+        // Hold deliveryLock across callback registration and backlog replay so recvJob cannot
+        // deliver newer chunks ahead of bufferedPreAttachData (strict FIFO ordering).
+        synchronized(deliveryLock) {
+            val backlog = mutableListOf<ByteArray>()
+            synchronized(stateLock) {
+                dataCallback = onData
+                closedCallback = onClosed
+                while (bufferedPreAttachData.isNotEmpty()) {
+                    backlog += bufferedPreAttachData.removeFirst()
+                }
             }
-        }
-        for (chunk in backlog) {
-            onData(chunk)
+            for (chunk in backlog) {
+                onData(chunk)
+            }
         }
         if (closed.get()) {
             onClosed()
@@ -932,9 +973,13 @@ class ReliableUdpChannel(
         established = false
 
         if (wasEstablished && addr != null && port > 0) {
+            // Send PKT_CLOSE directly (bypassing closed.get() guard in sendRaw) so the peer
+            // tears down the UDP session immediately instead of waiting for 15s idle timeout.
             val bye = buildPacket(PKT_CLOSE, 0, expectedRecvSeq, 0)
-            sendRaw(bye, addr, port)
-            sendRaw(bye, addr, port)
+            runCatching {
+                socket.send(DatagramPacket(bye, bye.size, addr, port))
+                socket.send(DatagramPacket(bye, bye.size, addr, port))
+            }
         }
 
         arqJob?.cancel()
@@ -995,13 +1040,25 @@ class ReliableUdpChannel(
                         remotePort = senderPort
                         gotPeerPunch = true
                         val ackPkt = buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes)
+                        val punchPkt = buildPacket(PKT_PUNCH, 0, 0, 0, tokenBytes)
                         sendRaw(ackPkt, sender, senderPort)
+                        sendRaw(punchPkt, sender, senderPort)
                         sendRaw(ackPkt, sender, senderPort)
                     } else if (pktType == PKT_PUNCH_ACK && payload.contentEquals(tokenBytes) && fromLocked) {
                         remoteAddr = sender
                         remotePort = senderPort
                         gotPeerAck = true
                         sendRaw(buildPacket(PKT_PUNCH_ACK, 0, 0, 0, tokenBytes), sender, senderPort)
+                    } else if (pktType == PKT_DATA && gotPeerPunch && fromLocked && lockedAddr != null) {
+                        // Peer already transitioned to established and began sending data (e.g. NYUP);
+                        // promote immediately and process this first PKT_DATA chunk without dropping it!
+                        val now = System.currentTimeMillis()
+                        established = true
+                        lastPeerActivityMs = now
+                        lastPacingRefillMs = now
+                        punchSignal.complete(true)
+                        handleIncomingData(seq, ack, sack, payload)
+                        continue
                     }
                     if (gotPeerAck && !established) {
                         val now = System.currentTimeMillis()
@@ -1112,7 +1169,9 @@ class ReliableUdpChannel(
         val ready = readyBytes
         val callback = cb
         if (ready != null && callback != null) {
-            callback.invoke(ready)
+            synchronized(deliveryLock) {
+                callback.invoke(ready)
+            }
         }
     }
 
@@ -1134,11 +1193,14 @@ class ReliableUdpChannel(
                     val addr = remoteAddr
                     val port = remotePort
                     if (addr != null && port > 0 && inFlight.isNotEmpty()) {
+                        val freshSack = computeSackMaskLocked()
                         for (pkt in inFlight.values) {
+                            if (pkt.sacked) continue
                             val backoff = 1.5.pow(minOf(pkt.retries, 4))
                             val rto = minOf((rtoMs * backoff).toLong(), 1200L)
                             if (now - pkt.lastSentMs >= rto) {
-                                sendRaw(pkt.rawDatagram, addr, port)
+                                val dgram = buildPacket(PKT_DATA, pkt.seq, expectedRecvSeq, freshSack, pkt.payload)
+                                sendRaw(dgram, addr, port)
                                 pkt.lastSentMs = now
                                 pkt.retries++
                                 hadTimeoutLoss = true
@@ -1148,10 +1210,15 @@ class ReliableUdpChannel(
 
                         // Tail Loss Probe (PTO): when queue is empty and small tail inFlight stalls
                         if (resent == 0 && sendPending.isEmpty() && inFlight.size <= 3) {
-                            val last = inFlight.lastEntry()?.value
-                            val ptoMs = maxOf(25L, (srttMs * 2.0).toLong()).coerceAtMost(250L)
+                            val last = inFlight.values.lastOrNull { !it.sacked }
+                            val ptoMs = if (hasRttSample) {
+                                maxOf(25L, (srttMs * 2.0).toLong()).coerceAtMost(250L)
+                            } else {
+                                rtoMs.toLong()
+                            }
                             if (last != null && last.retries == 0 && now - last.lastSentMs >= ptoMs) {
-                                sendRaw(last.rawDatagram, addr, port)
+                                val dgram = buildPacket(PKT_DATA, last.seq, expectedRecvSeq, freshSack, last.payload)
+                                sendRaw(dgram, addr, port)
                                 last.lastSentMs = now
                                 last.retries++
                             }
@@ -1280,8 +1347,9 @@ class ReliableUdpChannel(
         val sack = computeSackMaskLocked()
         val effectiveCwnd = cwnd.toInt().coerceIn(MIN_CWND.toInt(), MAX_CWND.toInt())
 
+        var unsackedInFlight = inFlight.values.count { !it.sacked }
         while (sendPending.isNotEmpty() &&
-            inFlight.size < effectiveCwnd &&
+            unsackedInFlight < effectiveCwnd &&
             (nextSendSeq - sendUnackedBase) < 256L &&
             pacingTokens >= 1.0
         ) {
@@ -1289,7 +1357,8 @@ class ReliableUdpChannel(
             val seq = nextSendSeq++
             val dgram = buildPacket(PKT_DATA, seq, expectedRecvSeq, sack, chunk)
             sendRaw(dgram, addr, port)
-            inFlight[seq] = InFlightPacket(seq, dgram, firstSentMs = nowMs, lastSentMs = nowMs)
+            inFlight[seq] = InFlightPacket(seq, chunk, firstSentMs = nowMs, lastSentMs = nowMs)
+            unsackedInFlight++
             pacingTokens -= 1.0
             // Piggybacked ACK satisfies pending delayed ACK
             unackedInOrderCount = 0
@@ -1321,10 +1390,11 @@ class ReliableUdpChannel(
         if (sackMask != 0L) {
             for (bit in 0 until 32) {
                 if ((sackMask and (1L shl bit)) != 0L) {
-                    val removed = inFlight.remove(cumAck + 1L + bit)
-                    if (removed != null) {
-                        if (removed.retries == 0 && removed.firstSentMs > 0L) {
-                            updateRttSampleLocked(now - removed.firstSentMs, now)
+                    val pkt = inFlight[cumAck + 1L + bit]
+                    if (pkt != null && !pkt.sacked) {
+                        pkt.sacked = true
+                        if (pkt.retries == 0 && pkt.firstSentMs > 0L) {
+                            updateRttSampleLocked(now - pkt.firstSentMs, now)
                         }
                         newlyAcked++
                     }
@@ -1338,10 +1408,17 @@ class ReliableUdpChannel(
                 val hole = inFlight[cumAck]
                 val addr = remoteAddr
                 val port = remotePort
-                if (hole != null && addr != null && port > 0) {
+                if (hole != null && !hole.sacked && addr != null && port > 0) {
                     val minGap = maxOf(12L, (srttMs * 0.45).toLong())
                     if (now - hole.lastSentMs >= minGap) {
-                        sendRaw(hole.rawDatagram, addr, port)
+                        val freshDgram = buildPacket(
+                            PKT_DATA,
+                            hole.seq,
+                            expectedRecvSeq,
+                            computeSackMaskLocked(),
+                            hole.payload,
+                        )
+                        sendRaw(freshDgram, addr, port)
                         hole.lastSentMs = now
                         hole.retries++
                         onCongestionEventLocked(now)
@@ -1369,7 +1446,9 @@ class ReliableUdpChannel(
     private fun updatePendingBytesLocked() {
         var total = 0L
         for (c in sendPending) total += c.size
-        for (p in inFlight.values) total += p.rawDatagram.size
+        for (p in inFlight.values) {
+            if (!p.sacked) total += (HEADER_SIZE + p.payload.size)
+        }
         pendingBytesAtomic.set(total)
     }
 

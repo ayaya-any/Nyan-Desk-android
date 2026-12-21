@@ -43,7 +43,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (viewModel.inSessionScreen.value && viewModel.sessionState.value.phase == SessionPhase.Connected) {
+        if (viewModel.inSessionScreen.value &&
+            viewModel.sessionState.value.phase == SessionPhase.Connected &&
+            !viewModel.localDialogOpen
+        ) {
             if (event.keyCode != KeyEvent.KEYCODE_BACK &&
                 event.keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
                 event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN

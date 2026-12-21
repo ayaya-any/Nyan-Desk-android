@@ -173,6 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveControlPreferences(updated: ControlPreferences) {
         prefs.saveControlPreferences(updated)
         _controlPrefs.value = updated
+        session.setAutoSelectCodec(updated.autoSelectCodec)
         session.setDynamicQualityMode(updated.dynamicQualityMode)
         if (sessionState.value.phase == SessionPhase.Connected) {
             session.updateSessionConfig(updated.toSessionConfig())
@@ -205,6 +206,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ),
         )
         _inSessionScreen.value = true
+        session.setAutoSelectCodec(_controlPrefs.value.autoSelectCodec)
         session.setDynamicQualityMode(_controlPrefs.value.dynamicQualityMode)
         session.connectDirect(cleanHost, safePort, password, _controlPrefs.value.toSessionConfig())
     }
@@ -230,6 +232,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ),
         )
         _inSessionScreen.value = true
+        session.setAutoSelectCodec(_controlPrefs.value.autoSelectCodec)
         session.setDynamicQualityMode(_controlPrefs.value.dynamicQualityMode)
         session.connectViaRendezvous(
             rendezvous = rendezvousClient,
@@ -249,9 +252,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun leaveSession() {
+        localDialogOpen = false
         session.disconnect()
         _inSessionScreen.value = false
     }
+
+    @Volatile
+    var localDialogOpen: Boolean = false
 
     fun removeRecent(id: String) {
         _recentConnections.value = prefs.removeRecentConnection(id)

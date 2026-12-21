@@ -111,6 +111,20 @@ class RemoteClientSession(
     private val trustHostRecorder: (String, String) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Strictly ordered single-consumer FIFO channel on Dispatchers.IO so input events (Down -> Up),
+    // text paste sequences, and file browser requests never race or write on Android's main thread.
+    private val outgoingChannel = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            for (op in outgoingChannel) {
+                runCatching { op() }
+            }
+        }
+    }
+
+    private fun enqueueOutgoing(block: suspend () -> Unit): Boolean =
+        outgoingChannel.trySend(block).isSuccess
 
     private val localDecodeCaps: Int = H264HardwareDecoder.probeDecodeCaps()
     @Volatile
@@ -133,10 +147,13 @@ class RemoteClientSession(
     private var fileController: RemoteFileController? = null
     private var fileForwardJob: Job? = null
     private var connectJob: Job? = null
+    private var handshakeTimeoutJob: Job? = null
     private var pingJob: Job? = null
     private var feedbackJob: Job? = null
     private var statsJob: Job? = null
     private var upgradeJob: Job? = null
+    @Volatile
+    private var lastRxMessageMs: Long = 0L
 
     private var ecdh: EcdhP256KeyPair? = null
     @Volatile
@@ -144,6 +161,8 @@ class RemoteClientSession(
     @Volatile
     private var peerHostCaps: CodecCapabilitiesMsg? = null
     private var targetHostHint: String = ""
+    @Volatile
+    private var expectedDeviceId: String = ""
     private var password: String = ""
     @Volatile
     private var sameAccountAuthToken: String = ""
@@ -180,6 +199,8 @@ class RemoteClientSession(
     private var lastAudioCodecName = ""
     @Volatile
     private var lastClipboardHash = ByteArray(0)
+    @Volatile
+    private var preferredAutoSelectCodec = true
     @Volatile
     private var autoSelectCodec = true
     @Volatile
@@ -246,7 +267,8 @@ class RemoteClientSession(
     ) {
         disconnect(silent = true)
         manualDisconnect.set(false)
-        this.targetHostHint = host.trim()
+        this.targetHostHint = host.trim().trim('[', ']')
+        this.expectedDeviceId = ""
         this.password = password
         this.sameAccountAuthToken = ""
         this.config = initialConfig
@@ -281,7 +303,9 @@ class RemoteClientSession(
     ) {
         disconnect(silent = true)
         manualDisconnect.set(false)
-        this.targetHostHint = targetDeviceId.trim()
+        val normExpected = targetDeviceId.filter { it.isLetterOrDigit() }
+        this.expectedDeviceId = normExpected
+        this.targetHostHint = normExpected.ifEmpty { targetDeviceId.trim() }
         this.password = password
         this.sameAccountAuthToken = ""
         this.config = initialConfig
@@ -320,6 +344,8 @@ class RemoteClientSession(
         manualDisconnect.set(true)
         connectJob?.cancel()
         connectJob = null
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = null
         pingJob?.cancel()
         pingJob = null
         feedbackJob?.cancel()
@@ -331,13 +357,19 @@ class RemoteClientSession(
         fileForwardJob?.cancel()
         fileForwardJob = null
 
+        val wasAuthenticated = authenticated
         val conn = connection
         connection = null
         if (conn != null) {
-            if (authenticated && conn.isOpen) {
-                runCatching { conn.sendMessage(MsgType.Disconnect) }
+            // Dispatch Disconnect + close off Android's UI main thread so TCP write / UDP PKT_CLOSE
+            // never hits NetworkOnMainThreadException.
+            CoroutineScope(Dispatchers.IO).launch {
+                if (wasAuthenticated && conn.isOpen) {
+                    runCatching { conn.sendMessage(MsgType.Disconnect) }
+                    delay(40)
+                }
+                runCatching { conn.close() }
             }
-            conn.close()
         }
 
         fileController?.close()
@@ -349,15 +381,18 @@ class RemoteClientSession(
         ecdh = null
         pendingKeys = null
         peerHostCaps = null
+        lastRxMessageMs = 0L
+        // Clear StateFlow bitmap references BEFORE resetting tileDecoder so Compose/HWUI never reads stale slots.
+        _tileBitmap.value = null
+        _stillOverlayBitmap.value = null
         audioEngine.stop()
         opusDecoder.reset()
         h264Decoder.reset()
         tileDecoder.reset()
-        _tileBitmap.value = null
-        _stillOverlayBitmap.value = null
         stillFrameActive = false
         udpFecActive = false
         effectiveDecodeCaps = localDecodeCaps
+        autoSelectCodec = preferredAutoSelectCodec
         audioDowngradedToAdpcm = false
 
         if (!silent) {
@@ -376,10 +411,11 @@ class RemoteClientSession(
     }
 
     fun setAutoSelectCodec(auto: Boolean) {
+        preferredAutoSelectCodec = auto
         autoSelectCodec = auto
         _uiState.value = _uiState.value.copy(autoSelectCodec = auto)
         if (authenticated) {
-            scope.launch {
+            enqueueOutgoing {
                 connection?.let { sendCodecCapabilities(it) }
             }
         }
@@ -473,7 +509,7 @@ class RemoteClientSession(
     fun requestKeyframe() {
         if (!authenticated) return
         needKeyframeFlag.set(true)
-        scope.launch {
+        enqueueOutgoing {
             connection?.sendMessage(MsgType.RequestKeyframe)
         }
     }
@@ -492,7 +528,7 @@ class RemoteClientSession(
             normY = normY.coerceIn(0.0, 1.0),
             wheelDelta = wheelDelta,
         )
-        scope.launch {
+        enqueueOutgoing {
             connection?.sendMessage(MsgType.MouseEvent, ProtocolCodec.serializeMouseEvent(msg))
         }
     }
@@ -500,14 +536,14 @@ class RemoteClientSession(
     fun sendKey(virtualKey: Int, isDown: Boolean, isExtended: Boolean = false, scanCode: Int = 0) {
         if (!authenticated || !_uiState.value.permissions.allowInput) return
         val msg = KeyEventMsg(virtualKey = virtualKey, scanCode = scanCode, isDown = isDown, isExtended = isExtended)
-        scope.launch {
+        enqueueOutgoing {
             connection?.sendMessage(MsgType.KeyEvent, ProtocolCodec.serializeKeyEvent(msg))
         }
     }
 
     fun sendKeyTap(virtualKey: Int, isExtended: Boolean = false) {
         if (!authenticated || !_uiState.value.permissions.allowInput) return
-        scope.launch {
+        enqueueOutgoing {
             connection?.sendMessage(
                 MsgType.KeyEvent,
                 ProtocolCodec.serializeKeyEvent(KeyEventMsg(virtualKey, 0, isDown = true, isExtended = isExtended)),
@@ -521,14 +557,15 @@ class RemoteClientSession(
 
     fun sendKeyCombo(vararg vks: Int) {
         if (!authenticated || !_uiState.value.permissions.allowInput || vks.isEmpty()) return
-        scope.launch {
-            for (vk in vks) {
+        val keysCopy = vks.copyOf()
+        enqueueOutgoing {
+            for (vk in keysCopy) {
                 connection?.sendMessage(
                     MsgType.KeyEvent,
                     ProtocolCodec.serializeKeyEvent(KeyEventMsg(vk, 0, isDown = true, isExtended = false)),
                 )
             }
-            for (vk in vks.reversed()) {
+            for (vk in keysCopy.reversed()) {
                 connection?.sendMessage(
                     MsgType.KeyEvent,
                     ProtocolCodec.serializeKeyEvent(KeyEventMsg(vk, 0, isDown = false, isExtended = false)),
@@ -538,9 +575,9 @@ class RemoteClientSession(
     }
 
     fun sendText(text: String) {
-        if (!authenticated || text.isEmpty()) return
+        if (!authenticated || !_uiState.value.permissions.allowInput || text.isEmpty()) return
         val allAsciiMapped = text.all { WindowsKeyCodes.mapAsciiChar(it) != null }
-        scope.launch {
+        enqueueOutgoing {
             if (allAsciiMapped) {
                 for (ch in text) {
                     val mapped = WindowsKeyCodes.mapAsciiChar(ch) ?: continue
@@ -565,31 +602,46 @@ class RemoteClientSession(
                         )
                     }
                 }
-            } else if (_uiState.value.permissions.allowClipboard) {
+            } else if (_uiState.value.permissions.allowClipboard && config.clipboardEnabled) {
                 val utf8 = text.toByteArray(StandardCharsets.UTF_8)
                 lastClipboardHash = NyanCrypto.sha256(utf8)
                 connection?.sendMessage(MsgType.ClipboardText, utf8)
                 delay(60)
-                sendKeyCombo(WindowsKeyCodes.VK_CONTROL, 'V'.code)
+                connection?.sendMessage(
+                    MsgType.KeyEvent,
+                    ProtocolCodec.serializeKeyEvent(KeyEventMsg(WindowsKeyCodes.VK_CONTROL, 0, isDown = true, isExtended = false)),
+                )
+                connection?.sendMessage(
+                    MsgType.KeyEvent,
+                    ProtocolCodec.serializeKeyEvent(KeyEventMsg('V'.code, 0, isDown = true, isExtended = false)),
+                )
+                connection?.sendMessage(
+                    MsgType.KeyEvent,
+                    ProtocolCodec.serializeKeyEvent(KeyEventMsg('V'.code, 0, isDown = false, isExtended = false)),
+                )
+                connection?.sendMessage(
+                    MsgType.KeyEvent,
+                    ProtocolCodec.serializeKeyEvent(KeyEventMsg(WindowsKeyCodes.VK_CONTROL, 0, isDown = false, isExtended = false)),
+                )
             }
         }
     }
 
     fun sendSpecialAction(action: SpecialKeyAction) {
         if (!authenticated || !_uiState.value.permissions.allowInput) return
-        scope.launch {
+        enqueueOutgoing {
             connection?.sendMessage(MsgType.SpecialAction, ProtocolCodec.serializeSpecialAction(action))
         }
     }
 
     fun pushLocalClipboard() {
-        if (!authenticated || !_uiState.value.permissions.allowClipboard) return
+        if (!authenticated || !_uiState.value.permissions.allowClipboard || !config.clipboardEnabled) return
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: return
         if (text.isEmpty() || text.length > 1024 * 1024) return
         val utf8 = text.toByteArray(StandardCharsets.UTF_8)
         lastClipboardHash = NyanCrypto.sha256(utf8)
-        scope.launch {
+        enqueueOutgoing {
             connection?.sendMessage(MsgType.ClipboardText, utf8)
         }
     }
@@ -603,10 +655,32 @@ class RemoteClientSession(
     ) {
         val conn = SecureConnection(transport, initialTransportLabel = customTransportLabel)
         connection = conn
+        lastRxMessageMs = System.currentTimeMillis()
 
-        val fc = RemoteFileController(context, scope) { type, payload ->
-            conn.sendMessage(type, payload)
+        // Guard against silently stalled TCP/Relay handshakes (45s allows Host's 32s manual approval)
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = scope.launch {
+            delay(45_000L)
+            if (!authenticated && !manualDisconnect.get() && connection === conn) {
+                failSession("远端握手认证超时")
+            }
         }
+
+        val fc = RemoteFileController(
+            context = context,
+            scope = scope,
+            sendMessage = { type, payload ->
+                // Never write on Android UI main thread (FileBrowserSheet triggers requests from onClick/LaunchedEffect)
+                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                    enqueueOutgoing {
+                        if (connection === conn) conn.sendMessage(type, payload)
+                    }
+                } else {
+                    conn.sendMessage(type, payload)
+                }
+            },
+            pendingBytesProvider = { conn.pendingBytesToWrite },
+        )
         fileController = fc
         fileForwardJob = scope.launch {
             fc.state.collect { _fileBrowserState.value = it }
@@ -629,9 +703,10 @@ class RemoteClientSession(
                     resetRelayLabelIfPending(conn)
                     return@launch
                 }
-                // Wait until primary Relay session completes authentication so authKey is established.
+                // Wait until primary Relay session completes authentication so authKey is established
+                // (40s exceeds Host's 32s manual approval timeout).
                 var waitedMs = 0L
-                while (isActive && !manualDisconnect.get() && (!authenticated || pendingKeys == null) && waitedMs < 15_000L) {
+                while (isActive && !manualDisconnect.get() && (!authenticated || pendingKeys == null) && waitedMs < 40_000L) {
                     delay(40)
                     waitedMs += 40
                 }
@@ -642,6 +717,7 @@ class RemoteClientSession(
                         is HotUpgradeTransport.P2pUdp -> upg.channel.close()
                         is HotUpgradeTransport.P2pTcp -> runCatching { upg.socket.close() }
                     }
+                    resetRelayLabelIfPending(activeConn)
                     return@launch
                 }
 
@@ -790,10 +866,15 @@ class RemoteClientSession(
     }
 
     private fun handleMessage(type: MsgType, payload: ByteArray) {
+        lastRxMessageMs = System.currentTimeMillis()
         if (!authenticated) {
             when (type) {
                 MsgType.ServerHello -> handleServerHello(payload)
-                MsgType.AuthResult -> handleAuthResult(payload)
+                MsgType.AuthResult -> {
+                    handshakeTimeoutJob?.cancel()
+                    handshakeTimeoutJob = null
+                    handleAuthResult(payload)
+                }
                 else -> Unit
             }
             return
@@ -885,9 +966,19 @@ class RemoteClientSession(
             return
         }
 
-        // 2. Enforce TOFU (Trust On First Use) fingerprint pinning
+        // 2. Enforce TOFU (Trust On First Use) fingerprint pinning using client-expected target key
         val fp = NyanCrypto.formatSha256Fingerprint(srv.identityPubKey)
-        val trustKey = srv.deviceId.ifBlank { targetHostHint }
+        val expId = expectedDeviceId
+        val trustKey = if (expId.isNotEmpty()) {
+            val normSrvId = srv.deviceId.filter { it.isLetterOrDigit() }
+            if (normSrvId != expId) {
+                failSession("安全警告：远端主机设备码 (${srv.deviceId}) 与目标设备码 ($expId) 不匹配，疑似中间人攻击！")
+                return
+            }
+            expId
+        } else {
+            targetHostHint
+        }
         val existingFp = trustedHostLookup(trustKey)
         if (!existingFp.isNullOrBlank() && existingFp != fp) {
             failSession(
@@ -1130,7 +1221,15 @@ class RemoteClientSession(
         pingJob?.cancel()
         pingJob = scope.launch {
             while (isActive && authenticated) {
-                connection?.sendMessage(MsgType.Ping, ProtocolCodec.serializePing(System.currentTimeMillis(), lastRttMs))
+                val conn = connection
+                if (conn != null && conn.transportKind != TransportKind.P2pUdp &&
+                    lastRxMessageMs > 0L &&
+                    System.currentTimeMillis() - lastRxMessageMs >= 20_000L
+                ) {
+                    failSession("远端主机响应超时，连接已断开")
+                    break
+                }
+                conn?.sendMessage(MsgType.Ping, ProtocolCodec.serializePing(System.currentTimeMillis(), lastRttMs))
                 delay(1000)
             }
         }

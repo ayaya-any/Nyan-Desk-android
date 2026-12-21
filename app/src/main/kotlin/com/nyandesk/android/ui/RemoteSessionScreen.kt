@@ -72,6 +72,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -132,10 +134,20 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
 
-    // Keep screen awake during remote control session and restore orientation on exit
+    // Keep screen awake during remote control session and restore orientation + sticky modifiers on exit
+    val latestStickyCtrl by rememberUpdatedState(stickyCtrl)
+    val latestStickyAlt by rememberUpdatedState(stickyAlt)
+    val latestStickyShift by rememberUpdatedState(stickyShift)
+    LaunchedEffect(showTextSender, showFileBrowser, showDisconnectConfirm, showQualitySheet) {
+        viewModel.localDialogOpen = showTextSender || showFileBrowser || showDisconnectConfirm || showQualitySheet
+    }
     DisposableEffect(activity) {
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose {
+            viewModel.localDialogOpen = false
+            if (latestStickyCtrl) viewModel.session.sendKey(WindowsKeyCodes.VK_CONTROL, false)
+            if (latestStickyAlt) viewModel.session.sendKey(WindowsKeyCodes.VK_MENU, false)
+            if (latestStickyShift) viewModel.session.sendKey(WindowsKeyCodes.VK_SHIFT, false)
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             viewModel.attachVideoSurface(null)
@@ -163,11 +175,14 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
             val videoW = sessionState.stats.videoWidth.takeIf { it > 0 } ?: (activeMon?.width?.takeIf { it > 0 } ?: 1920)
             val videoH = sessionState.stats.videoHeight.takeIf { it > 0 } ?: (activeMon?.height?.takeIf { it > 0 } ?: 1080)
             val aspectRatio = videoW.toFloat() / videoH.toFloat()
+            val latestAspectRatio by rememberUpdatedState(aspectRatio)
 
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(controlPrefs.touchMode, zoom, panOffset, videoW, videoH) {
+                    // Omit videoW/videoH from pointerInput keys so ABR DRS resolution steps never
+                    // cancel an active drag gesture mid-flight.
+                    .pointerInput(controlPrefs.touchMode, zoom, panOffset) {
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
                             val downTime = System.currentTimeMillis()
@@ -176,127 +191,134 @@ fun RemoteSessionScreen(viewModel: MainViewModel) {
                             var wheelAccum = 0f
                             var draggingLeft = false
 
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (pressed.size > maxPointers) maxPointers = pressed.size
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.size > maxPointers) maxPointers = pressed.size
 
-                                if (pressed.isEmpty()) {
-                                    val elapsed = System.currentTimeMillis() - downTime
-                                    if (draggingLeft) {
-                                        viewModel.session.sendMouse(MouseAction.LeftUp, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                    } else if (totalMove < 18f) {
-                                        if (maxPointers >= 2) {
-                                            // Two-finger tap -> Right click
-                                            viewModel.session.sendMouse(MouseAction.RightDown, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                            viewModel.session.sendMouse(MouseAction.RightUp, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                        } else if (elapsed >= 420L) {
-                                            // Long press -> Right click
-                                            if (controlPrefs.touchMode == TouchControlMode.DirectTouch) {
-                                                val (nx, ny) = screenToVideoNorm(
-                                                    pos = firstDown.position,
-                                                    viewW = size.width.toFloat(),
-                                                    viewH = size.height.toFloat(),
-                                                    aspect = aspectRatio,
-                                                    zoom = zoom,
-                                                    pan = panOffset,
-                                                )
-                                                cursorNormX = nx
-                                                cursorNormY = ny
-                                            }
-                                            viewModel.session.sendMouse(MouseAction.RightDown, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                            viewModel.session.sendMouse(MouseAction.RightUp, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                        } else {
-                                            // Single tap -> Left click
-                                            if (controlPrefs.touchMode == TouchControlMode.DirectTouch) {
-                                                val (nx, ny) = screenToVideoNorm(
-                                                    pos = firstDown.position,
-                                                    viewW = size.width.toFloat(),
-                                                    viewH = size.height.toFloat(),
-                                                    aspect = aspectRatio,
-                                                    zoom = zoom,
-                                                    pan = panOffset,
-                                                )
-                                                cursorNormX = nx
-                                                cursorNormY = ny
-                                            }
-                                            viewModel.session.sendMouse(MouseAction.LeftDown, cursorNormX.toDouble(), cursorNormY.toDouble())
+                                    if (pressed.isEmpty()) {
+                                        val elapsed = System.currentTimeMillis() - downTime
+                                        if (draggingLeft) {
+                                            draggingLeft = false
                                             viewModel.session.sendMouse(MouseAction.LeftUp, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                        }
-                                    }
-                                    break
-                                }
-
-                                if (pressed.size >= 2) {
-                                    val zoomChange = event.calculateZoom()
-                                    val panChange = event.calculatePan()
-                                    val centroid = event.calculateCentroid()
-                                    totalMove += panChange.getDistance()
-
-                                    if (abs(zoomChange - 1f) > 0.015f || zoom > 1.02f) {
-                                        val nextZoom = (zoom * zoomChange).coerceIn(1f, 4f)
-                                        zoom = nextZoom
-                                        if (nextZoom <= 1.02f) {
-                                            zoom = 1f
-                                            panOffset = Offset.Zero
-                                        } else {
-                                            val maxX = size.width * (nextZoom - 1f) / 2f
-                                            val maxY = size.height * (nextZoom - 1f) / 2f
-                                            panOffset = Offset(
-                                                x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY),
-                                            )
-                                        }
-                                    } else {
-                                        // Two-finger vertical drag at 1x -> Mouse Wheel
-                                        wheelAccum += panChange.y
-                                        if (abs(wheelAccum) >= 18f) {
-                                            val delta = if (wheelAccum > 0) 120 else -120
-                                            wheelAccum = 0f
-                                            val (nx, ny) = if (controlPrefs.touchMode == TouchControlMode.DirectTouch) {
-                                                screenToVideoNorm(centroid, size.width.toFloat(), size.height.toFloat(), aspectRatio, zoom, panOffset)
+                                        } else if (totalMove < 18f) {
+                                            if (maxPointers >= 2) {
+                                                // Two-finger tap -> Right click
+                                                viewModel.session.sendMouse(MouseAction.RightDown, cursorNormX.toDouble(), cursorNormY.toDouble())
+                                                viewModel.session.sendMouse(MouseAction.RightUp, cursorNormX.toDouble(), cursorNormY.toDouble())
+                                            } else if (elapsed >= 420L) {
+                                                // Long press -> Right click
+                                                if (controlPrefs.touchMode == TouchControlMode.DirectTouch) {
+                                                    val (nx, ny) = screenToVideoNorm(
+                                                        pos = firstDown.position,
+                                                        viewW = size.width.toFloat(),
+                                                        viewH = size.height.toFloat(),
+                                                        aspect = latestAspectRatio,
+                                                        zoom = zoom,
+                                                        pan = panOffset,
+                                                    )
+                                                    cursorNormX = nx
+                                                    cursorNormY = ny
+                                                }
+                                                viewModel.session.sendMouse(MouseAction.RightDown, cursorNormX.toDouble(), cursorNormY.toDouble())
+                                                viewModel.session.sendMouse(MouseAction.RightUp, cursorNormX.toDouble(), cursorNormY.toDouble())
                                             } else {
-                                                cursorNormX to cursorNormY
-                                            }
-                                            viewModel.session.sendMouse(MouseAction.WheelVertical, nx.toDouble(), ny.toDouble(), delta)
-                                        }
-                                    }
-                                    event.changes.forEach { it.consume() }
-                                } else {
-                                    val ch = pressed.first()
-                                    val delta = ch.position - ch.previousPosition
-                                    totalMove += delta.getDistance()
-                                    if (delta != Offset.Zero) {
-                                        if (controlPrefs.touchMode == TouchControlMode.Trackpad) {
-                                            val sensitivity = 1.35f / zoom
-                                            cursorNormX = (cursorNormX + (delta.x / maxOf(1f, size.width.toFloat())) * sensitivity).coerceIn(0f, 1f)
-                                            cursorNormY = (cursorNormY + (delta.y / maxOf(1f, size.height.toFloat())) * sensitivity).coerceIn(0f, 1f)
-                                            if (!draggingLeft && (System.currentTimeMillis() - downTime) > 380L && totalMove < 32f) {
-                                                draggingLeft = true
+                                                // Single tap -> Left click
+                                                if (controlPrefs.touchMode == TouchControlMode.DirectTouch) {
+                                                    val (nx, ny) = screenToVideoNorm(
+                                                        pos = firstDown.position,
+                                                        viewW = size.width.toFloat(),
+                                                        viewH = size.height.toFloat(),
+                                                        aspect = latestAspectRatio,
+                                                        zoom = zoom,
+                                                        pan = panOffset,
+                                                    )
+                                                    cursorNormX = nx
+                                                    cursorNormY = ny
+                                                }
                                                 viewModel.session.sendMouse(MouseAction.LeftDown, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                            } else {
-                                                viewModel.session.sendMouse(MouseAction.Move, cursorNormX.toDouble(), cursorNormY.toDouble())
-                                            }
-                                        } else {
-                                            val (nx, ny) = screenToVideoNorm(
-                                                pos = ch.position,
-                                                viewW = size.width.toFloat(),
-                                                viewH = size.height.toFloat(),
-                                                aspect = aspectRatio,
-                                                zoom = zoom,
-                                                pan = panOffset,
-                                            )
-                                            cursorNormX = nx
-                                            cursorNormY = ny
-                                            if (!draggingLeft && totalMove > 14f) {
-                                                draggingLeft = true
-                                                viewModel.session.sendMouse(MouseAction.LeftDown, nx.toDouble(), ny.toDouble())
-                                            } else {
-                                                viewModel.session.sendMouse(MouseAction.Move, nx.toDouble(), ny.toDouble())
+                                                viewModel.session.sendMouse(MouseAction.LeftUp, cursorNormX.toDouble(), cursorNormY.toDouble())
                                             }
                                         }
-                                        ch.consume()
+                                        break
                                     }
+
+                                    if (pressed.size >= 2) {
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        val centroid = event.calculateCentroid()
+                                        totalMove += panChange.getDistance()
+
+                                        if (abs(zoomChange - 1f) > 0.015f || zoom > 1.02f) {
+                                            val nextZoom = (zoom * zoomChange).coerceIn(1f, 4f)
+                                            zoom = nextZoom
+                                            if (nextZoom <= 1.02f) {
+                                                zoom = 1f
+                                                panOffset = Offset.Zero
+                                            } else {
+                                                val maxX = size.width * (nextZoom - 1f) / 2f
+                                                val maxY = size.height * (nextZoom - 1f) / 2f
+                                                panOffset = Offset(
+                                                    x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                    y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY),
+                                                )
+                                            }
+                                        } else {
+                                            // Two-finger vertical drag at 1x -> Mouse Wheel
+                                            wheelAccum += panChange.y
+                                            if (abs(wheelAccum) >= 18f) {
+                                                val delta = if (wheelAccum > 0) 120 else -120
+                                                wheelAccum = 0f
+                                                val (nx, ny) = if (controlPrefs.touchMode == TouchControlMode.DirectTouch) {
+                                                    screenToVideoNorm(centroid, size.width.toFloat(), size.height.toFloat(), latestAspectRatio, zoom, panOffset)
+                                                } else {
+                                                    cursorNormX to cursorNormY
+                                                }
+                                                viewModel.session.sendMouse(MouseAction.WheelVertical, nx.toDouble(), ny.toDouble(), delta)
+                                            }
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    } else {
+                                        val ch = pressed.first()
+                                        val delta = ch.position - ch.previousPosition
+                                        totalMove += delta.getDistance()
+                                        if (delta != Offset.Zero) {
+                                            if (controlPrefs.touchMode == TouchControlMode.Trackpad) {
+                                                val sensitivity = 1.35f / zoom
+                                                cursorNormX = (cursorNormX + (delta.x / maxOf(1f, size.width.toFloat())) * sensitivity).coerceIn(0f, 1f)
+                                                cursorNormY = (cursorNormY + (delta.y / maxOf(1f, size.height.toFloat())) * sensitivity).coerceIn(0f, 1f)
+                                                if (!draggingLeft && (System.currentTimeMillis() - downTime) > 380L && totalMove < 32f) {
+                                                    draggingLeft = true
+                                                    viewModel.session.sendMouse(MouseAction.LeftDown, cursorNormX.toDouble(), cursorNormY.toDouble())
+                                                } else {
+                                                    viewModel.session.sendMouse(MouseAction.Move, cursorNormX.toDouble(), cursorNormY.toDouble())
+                                                }
+                                            } else {
+                                                val (nx, ny) = screenToVideoNorm(
+                                                    pos = ch.position,
+                                                    viewW = size.width.toFloat(),
+                                                    viewH = size.height.toFloat(),
+                                                    aspect = latestAspectRatio,
+                                                    zoom = zoom,
+                                                    pan = panOffset,
+                                                )
+                                                cursorNormX = nx
+                                                cursorNormY = ny
+                                                if (!draggingLeft && totalMove > 14f) {
+                                                    draggingLeft = true
+                                                    viewModel.session.sendMouse(MouseAction.LeftDown, nx.toDouble(), ny.toDouble())
+                                                } else {
+                                                    viewModel.session.sendMouse(MouseAction.Move, nx.toDouble(), ny.toDouble())
+                                                }
+                                            }
+                                            ch.consume()
+                                        }
+                                    }
+                                }
+                            } finally {
+                                if (draggingLeft) {
+                                    viewModel.session.sendMouse(MouseAction.LeftUp, cursorNormX.toDouble(), cursorNormY.toDouble())
                                 }
                             }
                         }

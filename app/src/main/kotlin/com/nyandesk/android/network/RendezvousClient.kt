@@ -150,6 +150,8 @@ class RendezvousClient(
     @Volatile
     private var txTertiary = 0L
     @Volatile
+    private var txAlt = 0L
+    @Volatile
     private var primarySentMs = 0L
     @Volatile
     private var primaryMapped = ""
@@ -164,7 +166,13 @@ class RendezvousClient(
     @Volatile
     private var tertiaryObs: Pair<String, Int>? = null
     @Volatile
+    private var altObs: Pair<String, Int>? = null
+    @Volatile
     private var publicUdpAddr = ""
+    @Volatile
+    private var lastReportedWarmPort: Int = 0
+    @Volatile
+    private var lastReportedPublicUdpAddr: String = ""
     @Volatile
     private var peerTlsFingerprint = ""
     @Volatile
@@ -199,8 +207,11 @@ class RendezvousClient(
         val result: CompletableDeferred<Result<RendezvousConnectOutcome>> = CompletableDeferred(),
         @Volatile var activePunchToken: String = "",
         @Volatile var activePunchChannel: ReliableUdpChannel? = null,
+        @Volatile var activePunchJob: Job? = null,
         @Volatile var sameAccountAuthToken: String = "",
     )
+
+    private fun normDeviceId(raw: String): String = raw.filter { it.isLetterOrDigit() }
 
     private val attemptLock = Any()
     @Volatile
@@ -470,6 +481,7 @@ class RendezvousClient(
 
         val attempt = PendingConnectAttempt(normTarget, onStatus)
         synchronized(attemptLock) {
+            currentAttempt?.activePunchJob?.cancel()
             currentAttempt?.activePunchChannel?.close()
             currentAttempt?.result?.complete(Result.failure(IllegalStateException("已有新的连接请求")))
             currentAttempt = attempt
@@ -477,7 +489,14 @@ class RendezvousClient(
 
         withContext(Dispatchers.IO) {
             ensureWarmUdpSocket()
-            probeStun()
+            if (publicUdpAddr.isEmpty()) {
+                probeStun()
+                var waited = 0
+                while (waited < 220 && publicUdpAddr.isEmpty() && running) {
+                    delay(20)
+                    waited += 20
+                }
+            }
             val localIps = JSONArray()
             for (ip in LanDiscovery.localIpAddresses()) localIps.put(ip)
             val udpPort = synchronized(warmUdpLock) { warmUdp?.localPort ?: 0 }
@@ -506,6 +525,7 @@ class RendezvousClient(
                     currentAttempt = null
                 }
             }
+            attempt.activePunchJob?.cancel()
             attempt.activePunchChannel?.close()
             throw IllegalStateException("连接远端设备超时，请检查目标是否在线", e)
         }
@@ -583,6 +603,11 @@ class RendezvousClient(
                 val input = DataInputStream(sock.getInputStream())
 
                 probeStun()
+                var stunWaitMs = 0
+                while (stunWaitMs < 220 && publicUdpAddr.isEmpty() && running) {
+                    delay(20)
+                    stunWaitMs += 20
+                }
                 sendRegister(cfg)
 
                 while (running && scope.isActive && !sock.isClosed) {
@@ -606,6 +631,20 @@ class RendezvousClient(
                 heartbeatJob?.cancel()
                 heartbeatJob = null
                 _accountPeers.value = emptyList()
+                val droppedAttempt = synchronized(attemptLock) {
+                    val a = currentAttempt
+                    currentAttempt = null
+                    a
+                }
+                droppedAttempt?.activePunchJob?.cancel()
+                droppedAttempt?.activePunchChannel?.close()
+                droppedAttempt?.result?.complete(Result.failure(IllegalStateException("信令连接已断开")))
+                val droppedLogin = synchronized(loginLock) {
+                    val l = pendingLogin
+                    pendingLogin = null
+                    l
+                }
+                droppedLogin?.complete(Result.failure(IllegalStateException("信令连接已断开")))
                 runCatching { signalSocket?.close() }
                 signalSocket = null
                 signalOut = null
@@ -742,6 +781,9 @@ class RendezvousClient(
                         _accountPeers.value = emptyList()
                         runCatching { signalSocket?.close() }
                         onAccountSessionInvalidated(err)
+                    } else {
+                        // Close signaling socket so runConnectionLoop retries after backoff instead of hanging
+                        runCatching { signalSocket?.close() }
                     }
                     _status.value = _status.value.copy(
                         enabled = true,
@@ -763,15 +805,21 @@ class RendezvousClient(
                 val alt = obj.optString("stun_alt_ip", "")
                 val tcpPort = obj.optInt("observed_tcp_port", 0)
                 val prevT = effectiveStunTertiary
+                val prevAlt = stunAltIp
+                val prevTcp = observedTcpPort
                 if (tPort > 0) effectiveStunTertiary = tPort
                 if (alt.isNotBlank()) stunAltIp = alt
                 if (tcpPort > 0) observedTcpPort = tcpPort
-                if (tPort > 0 && tPort != prevT) {
+                if ((tPort > 0 && tPort != prevT) || (alt.isNotBlank() && alt != prevAlt)) {
                     scope.launch(Dispatchers.IO) {
                         probeStun()
                         delay(450)
                         sendNatCapabilities()
                         sendHeartbeat()
+                    }
+                } else if (tcpPort > 0 && tcpPort != prevTcp) {
+                    scope.launch(Dispatchers.IO) {
+                        sendNatCapabilities()
                     }
                 }
             }
@@ -842,7 +890,9 @@ class RendezvousClient(
                     }
                 }
 
+                val peerId = normDeviceId(obj.optString("peer_device_id", ""))
                 val attempt = currentAttempt ?: return
+                if (peerId.isNotEmpty() && peerId != attempt.targetDeviceId) return
                 attempt.activePunchToken = token
                 attempt.sameAccountAuthToken = authTok
                 val trickleCh = Channel<TrickleUdpUpdate>(capacity = Channel.UNLIMITED)
@@ -917,7 +967,7 @@ class RendezvousClient(
                     }
                 } else {
                     attempt.onStatus("正在执行 ${strategy.label}...")
-                    scope.launch(Dispatchers.IO) {
+                    attempt.activePunchJob = scope.launch(Dispatchers.IO) {
                         try {
                             val won = executeNatPunchPlan(
                                 sock = sock,
@@ -938,21 +988,11 @@ class RendezvousClient(
                                 timeoutMs = timeoutMs,
                             )
                             if (won != null) {
-                                sendSignalJson(
-                                    JSONObject().apply {
-                                        put("type", "punch_result")
-                                        put("session_token", token)
-                                        put("succeeded", true)
-                                    },
-                                )
-                                synchronized(attemptLock) {
-                                    if (currentAttempt === attempt) currentAttempt = null
-                                }
                                 val transport: ByteTransport = when (won) {
                                     is HotUpgradeTransport.P2pUdp -> won.channel
                                     is HotUpgradeTransport.P2pTcp -> TcpByteTransport(won.socket, TransportKind.P2pTcp)
                                 }
-                                attempt.result.complete(
+                                val accepted = attempt.result.complete(
                                     Result.success(
                                         RendezvousConnectOutcome(
                                             transport = transport,
@@ -961,6 +1001,20 @@ class RendezvousClient(
                                         ),
                                     ),
                                 )
+                                if (accepted) {
+                                    synchronized(attemptLock) {
+                                        if (currentAttempt === attempt) currentAttempt = null
+                                    }
+                                    sendSignalJson(
+                                        JSONObject().apply {
+                                            put("type", "punch_result")
+                                            put("session_token", token)
+                                            put("succeeded", true)
+                                        },
+                                    )
+                                } else {
+                                    transport.close()
+                                }
                             } else if (!attempt.result.isCompleted) {
                                 attempt.onStatus("P2P 穿透未成功，自动切换加密中继...")
                                 sendSignalJson(
@@ -980,11 +1034,18 @@ class RendezvousClient(
 
             "connect_error" -> {
                 val err = obj.optString("error", "连接目标设备失败")
+                val errTarget = normDeviceId(obj.optString("target_device_id", ""))
                 val attempt = synchronized(attemptLock) {
                     val a = currentAttempt
-                    currentAttempt = null
-                    a
+                    if (a != null && (errTarget.isEmpty() || errTarget == a.targetDeviceId)) {
+                        currentAttempt = null
+                        a
+                    } else {
+                        null
+                    }
                 }
+                attempt?.activePunchJob?.cancel()
+                attempt?.activePunchChannel?.close()
                 attempt?.result?.complete(Result.failure(IllegalStateException(err)))
             }
 
@@ -992,6 +1053,7 @@ class RendezvousClient(
                 val role = obj.optString("role")
                 if (role != "client") return
                 val token = obj.optString("session_token")
+                val peerId = normDeviceId(obj.optString("peer_device_id", ""))
                 val peerPub = obj.optString("peer_public_udp_addr", "")
                 val timeoutMs = obj.optInt("punch_timeout_ms", 2800)
                 val sameAccount = obj.optBoolean("same_account", false)
@@ -1007,6 +1069,7 @@ class RendezvousClient(
                     if (peerPub.isNotBlank()) add(peerPub)
                 }
                 val attempt = currentAttempt ?: return
+                if (peerId.isNotEmpty() && peerId != attempt.targetDeviceId) return
                 attempt.activePunchToken = token
                 attempt.sameAccountAuthToken = authTok
                 attempt.onStatus(
@@ -1017,7 +1080,7 @@ class RendezvousClient(
                     },
                 )
 
-                scope.launch(Dispatchers.IO) {
+                attempt.activePunchJob = scope.launch(Dispatchers.IO) {
                     val sock = takeWarmUdpSocket()
                     val channel = ReliableUdpChannel(sock)
                     attempt.activePunchChannel = channel
@@ -1025,19 +1088,23 @@ class RendezvousClient(
                     val candidates = ReliableUdpChannel.parseEndpoints(allAddrs)
                     val ok = channel.punch(scope, token, candidates, timeoutMs)
                     if (ok) {
-                        sendSignalJson(
-                            JSONObject().apply {
-                                put("type", "punch_result")
-                                put("session_token", token)
-                                put("succeeded", true)
-                            },
-                        )
-                        synchronized(attemptLock) {
-                            if (currentAttempt === attempt) currentAttempt = null
-                        }
-                        attempt.result.complete(
+                        val accepted = attempt.result.complete(
                             Result.success(RendezvousConnectOutcome(channel, attempt.sameAccountAuthToken)),
                         )
+                        if (accepted) {
+                            synchronized(attemptLock) {
+                                if (currentAttempt === attempt) currentAttempt = null
+                            }
+                            sendSignalJson(
+                                JSONObject().apply {
+                                    put("type", "punch_result")
+                                    put("session_token", token)
+                                    put("succeeded", true)
+                                },
+                            )
+                        } else {
+                            channel.close()
+                        }
                     } else {
                         attempt.activePunchChannel = null
                         if (!attempt.result.isCompleted) {
@@ -1057,15 +1124,23 @@ class RendezvousClient(
                 val role = obj.optString("role")
                 if (role != "client") return
                 val token = obj.optString("session_token")
+                val peerId = normDeviceId(obj.optString("peer_device_id", ""))
                 val relayPort = obj.optInt("relay_port", effectiveRelayPort)
                 val reason = obj.optString("reason", "relay")
                 val sameAccount = obj.optBoolean("same_account", false)
                 val authTok = if (sameAccount) obj.optString("account_auth_token", "") else ""
                 val attempt = currentAttempt ?: return
+                if ((attempt.activePunchToken.isNotEmpty() && token != attempt.activePunchToken) ||
+                    (peerId.isNotEmpty() && peerId != attempt.targetDeviceId)
+                ) {
+                    return
+                }
 
                 if (authTok.isNotEmpty()) {
                     attempt.sameAccountAuthToken = authTok
                 }
+                attempt.activePunchJob?.cancel()
+                attempt.activePunchJob = null
                 attempt.activePunchChannel?.close()
                 attempt.activePunchChannel = null
                 attempt.onStatus(
@@ -1188,26 +1263,37 @@ class RendezvousClient(
 
     private fun quickFreshStunProbe(sock: DatagramSocket): FreshStunSnapshot? {
         val serverIp = resolvedServerAddr ?: return null
-        val ports = buildList {
-            if (effectiveStunPrimary > 0) add(effectiveStunPrimary)
-            if (effectiveStunSecondary > 0 && effectiveStunSecondary != effectiveStunPrimary) add(effectiveStunSecondary)
-            if (effectiveStunTertiary > 0 && effectiveStunTertiary != effectiveStunPrimary && effectiveStunTertiary != effectiveStunSecondary) {
-                add(effectiveStunTertiary)
+        val targets = buildList {
+            if (effectiveStunPrimary > 0) add(serverIp to effectiveStunPrimary)
+            if (effectiveStunSecondary > 0 && effectiveStunSecondary != effectiveStunPrimary) {
+                add(serverIp to effectiveStunSecondary)
+            }
+            if (effectiveStunTertiary > 0 &&
+                effectiveStunTertiary != effectiveStunPrimary &&
+                effectiveStunTertiary != effectiveStunSecondary
+            ) {
+                add(serverIp to effectiveStunTertiary)
+            }
+            val alt = stunAltIp.trim()
+            if (alt.isNotEmpty() && effectiveStunPrimary > 0) {
+                runCatching { InetAddress.getByName(alt) }.getOrNull()?.let { altAddr ->
+                    if (altAddr != serverIp) add(altAddr to effectiveStunPrimary)
+                }
             }
         }
-        if (ports.isEmpty()) return null
-        val obs = ArrayList<Pair<String, Int>>(ports.size)
+        if (targets.isEmpty()) return null
+        val obs = ArrayList<Pair<String, Int>>(targets.size)
         val buf = ByteArray(512)
         val dp = DatagramPacket(buf, buf.size)
         val prevTimeout = runCatching { sock.soTimeout }.getOrDefault(0)
         runCatching { sock.soTimeout = 120 }
         try {
-            for (port in ports) {
+            for ((targetIp, port) in targets) {
                 val tx = nextTxId.getAndIncrement()
                 val req = ByteArray(12)
                 req[0] = 'N'.code.toByte(); req[1] = 'Y'.code.toByte(); req[2] = 'S'.code.toByte(); req[3] = 'T'.code.toByte()
                 for (i in 0 until 8) req[4 + i] = ((tx ushr ((7 - i) * 8)) and 0xFFL).toByte()
-                runCatching { sock.send(DatagramPacket(req, req.size, serverIp, port)) }
+                runCatching { sock.send(DatagramPacket(req, req.size, targetIp, port)) }
                 val endAt = System.currentTimeMillis() + 140L
                 while (System.currentTimeMillis() < endAt) {
                     try {
@@ -1292,9 +1378,10 @@ class RendezvousClient(
         val effLocalNat = fresh?.natType ?: localNatSnap
         val effLocalRand = fresh?.portRandom ?: localRandomSnap
 
+        // Only include peerPublicTcpAddr for NYTP simultaneous open; peerLocalTcp points at
+        // Host's NyanWire v2 listener (19527) which does not speak the 36-byte NYTP handshake.
         val tcpCands = buildList {
             if (peerPubTcp.isNotBlank()) add(peerPubTcp)
-            addAll(peerLocalTcp)
         }
         val runUdp = strategy != PunchStrategy.TcpSimultaneous
         val tcpDelayMs = if (strategy == PunchStrategy.TcpSimultaneous) 0L else 3200L
@@ -1446,6 +1533,8 @@ class RendezvousClient(
             primaryObs = null
             secondaryObs = null
             tertiaryObs = null
+            altObs = null
+            publicUdpAddr = ""
             stunRecvJob?.cancel()
             stunRecvJob = scope.launch(Dispatchers.IO) {
                 listenStunResponses(sock)
@@ -1477,7 +1566,7 @@ class RendezvousClient(
         val sock = synchronized(warmUdpLock) { warmUdp } ?: return
         if (sock.isClosed) return
 
-        fun sendProbe(port: Int, txId: Long) {
+        fun sendProbe(targetIp: InetAddress, port: Int, txId: Long) {
             if (port <= 0) return
             val pkt = ByteArray(12)
             pkt[0] = 'N'.code.toByte()
@@ -1487,21 +1576,27 @@ class RendezvousClient(
             for (i in 0 until 8) {
                 pkt[4 + i] = ((txId ushr ((7 - i) * 8)) and 0xFFL).toByte()
             }
-            runCatching { sock.send(DatagramPacket(pkt, pkt.size, serverIp, port)) }
+            runCatching { sock.send(DatagramPacket(pkt, pkt.size, targetIp, port)) }
         }
 
         stunProbeJob?.cancel()
         stunProbeJob = scope.launch(Dispatchers.IO) {
-            // Space the 3 STUN probes sequentially (35ms apart) so Symmetric NAT port strides
-            // are allocated in strict primary -> secondary -> tertiary order without reordering.
+            // Reset per-round observations so stale replies from an earlier probe/network never
+            // mix with new ones and trigger false random-Symmetric NAT classification.
+            primaryObs = null
+            secondaryObs = null
+            tertiaryObs = null
+            altObs = null
+            // Space the STUN probes sequentially (35ms apart) so Symmetric NAT port strides
+            // are allocated in strict primary -> secondary -> tertiary -> alt order.
             txPrimary = nextTxId.getAndIncrement()
             primarySentMs = System.currentTimeMillis()
-            sendProbe(effectiveStunPrimary, txPrimary)
+            sendProbe(serverIp, effectiveStunPrimary, txPrimary)
             if (effectiveStunSecondary > 0 && effectiveStunSecondary != effectiveStunPrimary) {
                 delay(35)
                 if (!running || sock.isClosed) return@launch
                 txSecondary = nextTxId.getAndIncrement()
-                sendProbe(effectiveStunSecondary, txSecondary)
+                sendProbe(serverIp, effectiveStunSecondary, txSecondary)
             }
             if (effectiveStunTertiary > 0 &&
                 effectiveStunTertiary != effectiveStunPrimary &&
@@ -1510,7 +1605,17 @@ class RendezvousClient(
                 delay(35)
                 if (!running || sock.isClosed) return@launch
                 txTertiary = nextTxId.getAndIncrement()
-                sendProbe(effectiveStunTertiary, txTertiary)
+                sendProbe(serverIp, effectiveStunTertiary, txTertiary)
+            }
+            val alt = stunAltIp.trim()
+            if (alt.isNotEmpty() && effectiveStunPrimary > 0) {
+                val altAddr = runCatching { InetAddress.getByName(alt) }.getOrNull()
+                if (altAddr != null && altAddr != serverIp) {
+                    delay(35)
+                    if (!running || sock.isClosed) return@launch
+                    txAlt = nextTxId.getAndIncrement()
+                    sendProbe(altAddr, effectiveStunPrimary, txAlt)
+                }
             }
         }
     }
@@ -1553,17 +1658,24 @@ class RendezvousClient(
             } else if (txId == txSecondary) {
                 secondaryMapped = mapped
                 secondaryObs = pubIp to pubPort
+                // Keep freshest observed port as base for 2-port linear symmetric NAT prediction.
+                publicUdpAddr = mapped
             } else if (txId == txTertiary) {
                 tertiaryMapped = mapped
                 tertiaryObs = pubIp to pubPort
-                // For linear symmetric NAT, the latest STUN port is the freshest base for prediction.
                 publicUdpAddr = mapped
+            } else if (txId == txAlt) {
+                altObs = pubIp to pubPort
+                publicUdpAddr = mapped
+            } else {
+                continue
             }
 
             val orderedObs = buildList {
                 primaryObs?.let { add(it) }
                 secondaryObs?.let { add(it) }
                 tertiaryObs?.let { add(it) }
+                altObs?.let { add(it) }
             }
             val prev = natType
             val prevDelta = natPortDelta
@@ -1573,7 +1685,11 @@ class RendezvousClient(
             natPortDelta = cls.portDelta
             natPortRandom = cls.portRandom
 
-            if (_status.value.registered && (natType != prev || natPortDelta != prevDelta || natPortRandom != prevRand)) {
+            val curWarmPort = sock.localPort
+            val endpointChanged = curWarmPort != lastReportedWarmPort || publicUdpAddr != lastReportedPublicUdpAddr
+            if (_status.value.registered && (natType != prev || natPortDelta != prevDelta || natPortRandom != prevRand || endpointChanged)) {
+                lastReportedWarmPort = curWarmPort
+                lastReportedPublicUdpAddr = publicUdpAddr
                 val tlsTag = if (settings.useTls) " (TLS)" else ""
                 _status.value = _status.value.copy(
                     natType = natType,

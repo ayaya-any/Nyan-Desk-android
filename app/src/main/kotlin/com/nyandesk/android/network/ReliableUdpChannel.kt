@@ -785,6 +785,10 @@ class ReliableUdpChannel(
     /**
      * Performs the client side of the 41-byte `"NYUP"` HMAC-SHA256 path-upgrade handshake on this
      * established `ReliableUdpChannel`, returning `(freshEpochKeys, anyTrailingStreamBytes)`.
+     *
+     * Any trailing bytes in the handshake packet AND any subsequent `PKT_DATA` chunks arriving
+     * before `SecureConnection.hotSwapTransport()` attaches `startReading()` are preserved in strict
+     * FIFO order inside `bufferedPreAttachData` so zero encrypted post-upgrade frames are ever lost.
      */
     suspend fun performClientPathUpgradeHandshake(
         scope: CoroutineScope,
@@ -796,26 +800,66 @@ class ReliableUdpChannel(
         val myPkt = NyanCrypto.buildPathUpgradePacket(authKey32, epoch, isHost = false, sessionToken = sessionToken)
         val ready = CompletableDeferred<ByteArray?>()
         val acc = ByteArrayOutputStream(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN)
+        var handshakeDone = false
+        var earlyResult: ByteArray? = null
 
-        startReading(
-            scope = scope,
-            onData = { chunk ->
-                synchronized(acc) {
-                    acc.write(chunk)
-                    if (acc.size() >= NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN && !ready.isCompleted) {
-                        ready.complete(acc.toByteArray())
+        synchronized(stateLock) {
+            while (bufferedPreAttachData.isNotEmpty()) {
+                val chunk = bufferedPreAttachData.removeFirst()
+                acc.write(chunk)
+                if (acc.size() >= NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN) {
+                    val all = acc.toByteArray()
+                    earlyResult = all.copyOfRange(0, NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN)
+                    if (all.size > NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN) {
+                        bufferedPreAttachData.addFirst(
+                            all.copyOfRange(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN, all.size),
+                        )
                     }
+                    handshakeDone = true
+                    break
                 }
-            },
-            onClosed = {
-                if (!ready.isCompleted) ready.complete(null)
-            },
-            onError = {
-                if (!ready.isCompleted) ready.complete(null)
-            },
-        )
+            }
+            if (!handshakeDone) {
+                dataCallback = { chunk ->
+                    var doneBytes: ByteArray? = null
+                    synchronized(stateLock) {
+                        if (handshakeDone) {
+                            bufferedPreAttachData.addLast(chunk)
+                        } else {
+                            acc.write(chunk)
+                            if (acc.size() >= NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN) {
+                                val all = acc.toByteArray()
+                                doneBytes = all.copyOfRange(0, NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN)
+                                if (all.size > NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN) {
+                                    bufferedPreAttachData.addFirst(
+                                        all.copyOfRange(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN, all.size),
+                                    )
+                                }
+                                handshakeDone = true
+                                dataCallback = null
+                                closedCallback = null
+                            }
+                        }
+                    }
+                    doneBytes?.let { ready.complete(it) }
+                }
+                closedCallback = {
+                    if (!ready.isCompleted) ready.complete(null)
+                }
+            }
+        }
+
+        if (earlyResult != null) {
+            ready.complete(earlyResult)
+        } else if (closed.get()) {
+            ready.complete(null)
+        }
 
         if (!write(myPkt)) {
+            synchronized(stateLock) {
+                dataCallback = null
+                closedCallback = null
+            }
             close()
             return null
         }
@@ -825,6 +869,10 @@ class ReliableUdpChannel(
         } catch (_: Exception) {
             null
         } ?: run {
+            synchronized(stateLock) {
+                dataCallback = null
+                closedCallback = null
+            }
             close()
             return null
         }
@@ -833,13 +881,10 @@ class ReliableUdpChannel(
             close()
             return null
         }
-        val leftover = if (raw.size > NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN) {
-            raw.copyOfRange(NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN, raw.size)
-        } else {
-            ByteArray(0)
-        }
         val keys = NyanCrypto.derivePathUpgradeKeys(authKey32, epoch, sessionToken)
-        return keys to leftover
+        // All trailing & subsequent stream bytes are preserved in order in bufferedPreAttachData
+        // and will be replayed by SecureConnection.hotSwapTransport() -> startReading().
+        return keys to ByteArray(0)
     }
 
     override fun startReading(

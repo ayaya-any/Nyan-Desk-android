@@ -451,8 +451,10 @@ class NyanDeskCoreTests {
                             val expectedPw = NyanCrypto.hashTempPassword("nyan-pass", hostDeviceId)
                             val expectedProof = NyanCrypto.computeAuthProof(keys.authKey, expectedPw, serverNonce, cli.clientNonce)
                             assertTrue(NyanCrypto.constantTimeEqual(expectedProof, cli.tempPasswordProof))
-                            serverConn.sendMessage(MsgType.AuthResult, ProtocolCodec.serializeAuthResult(AuthResultMsg(accepted = true)))
+                            // NyanWire v2 (aligned with Nyan-Desk-Core / Windows Host):
+                            // enable AES-256-GCM immediately after ClientHello BEFORE sending AuthResult (s2c seq = 0).
                             serverConn.enableEncryption(keys.s2cKey, keys.s2cSalt, keys.c2sKey, keys.c2sSalt)
+                            serverConn.sendMessage(MsgType.AuthResult, ProtocolCodec.serializeAuthResult(AuthResultMsg(accepted = true)))
                         }
 
                         MsgType.MouseEvent -> {
@@ -497,13 +499,13 @@ class NyanDeskCoreTests {
                                     ),
                                 ),
                             )
+                            clientConn.enableEncryption(keys.c2sKey, keys.c2sSalt, keys.s2cKey, keys.s2cSalt)
                         }
 
                         MsgType.AuthResult -> {
                             val res = ProtocolCodec.deserializeAuthResult(payload)
                             assertTrue(res.accepted)
-                            val k = clientPendingKeys!!
-                            clientConn.enableEncryption(k.c2sKey, k.c2sSalt, k.s2cKey, k.s2cSalt)
+                            assertNotNull(clientPendingKeys)
                             clientConn.sendMessage(
                                 MsgType.MouseEvent,
                                 ProtocolCodec.serializeMouseEvent(MouseEventMsg(MouseAction.LeftDown, 0.42, 0.84, 0)),
@@ -661,11 +663,11 @@ class NyanDeskCoreTests {
                             )
                             assertFalse(NyanCrypto.constantTimeEqual(forgedProof, cli.sameAccountProof))
 
+                            serverConn.enableEncryption(keys.s2cKey, keys.s2cSalt, keys.c2sKey, keys.c2sSalt)
                             serverConn.sendMessage(
                                 MsgType.AuthResult,
                                 ProtocolCodec.serializeAuthResult(AuthResultMsg(accepted = true)),
                             )
-                            serverConn.enableEncryption(keys.s2cKey, keys.s2cSalt, keys.c2sKey, keys.c2sSalt)
                         }
 
                         MsgType.MouseEvent -> {
@@ -724,13 +726,13 @@ class NyanDeskCoreTests {
                                     ),
                                 ),
                             )
+                            clientConn.enableEncryption(keys.c2sKey, keys.c2sSalt, keys.s2cKey, keys.s2cSalt)
                         }
 
                         MsgType.AuthResult -> {
                             val res = ProtocolCodec.deserializeAuthResult(payload)
                             assertTrue(res.accepted)
-                            val k = clientPendingKeys!!
-                            clientConn.enableEncryption(k.c2sKey, k.c2sSalt, k.s2cKey, k.s2cSalt)
+                            assertNotNull(clientPendingKeys)
                             clientConn.sendMessage(
                                 MsgType.MouseEvent,
                                 ProtocolCodec.serializeMouseEvent(MouseEventMsg(MouseAction.RightDown, 0.25, 0.75, 0)),
@@ -1058,5 +1060,262 @@ class NyanDeskCoreTests {
         assertEquals(256, ports.size)
         val inIana = ports.count { it >= 49152 }
         assertTrue("Expected >=180 ports in 49152..65535, got $inIana", inIana >= 180)
+    }
+
+    @Test
+    fun testEncryptedAuthResultRejectionDecodesErrorMessage() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val acceptDeferred = async(Dispatchers.IO) { serverSocket.accept() }
+        val clientRaw = Socket("127.0.0.1", serverSocket.localPort)
+        val serverRaw = acceptDeferred.await()
+        serverSocket.close()
+
+        val serverConn = SecureConnection(TcpByteTransport(serverRaw, TransportKind.DirectTcp))
+        val clientConn = SecureConnection(TcpByteTransport(clientRaw, TransportKind.DirectTcp))
+
+        try {
+            val serverIdentity = EcdsaP256IdentityKeyPair()
+            val serverEcdh = EcdhP256KeyPair()
+            val serverNonce = NyanCrypto.randomBytes(32)
+            val hostDeviceId = "555666777"
+            val gotAuthResult = CompletableDeferred<AuthResultMsg>()
+
+            serverConn.start(
+                scope = ioScope,
+                onMessage = { type, payload ->
+                    if (type == MsgType.ClientHello) {
+                        val cli = ProtocolCodec.deserializeClientHello(payload)
+                        val shared = serverEcdh.deriveSharedSecret(cli.clientEcdhPubKey)
+                        val keys = NyanCrypto.deriveSessionKeys(shared, serverNonce, cli.clientNonce)
+                        serverConn.enableEncryption(keys.s2cKey, keys.s2cSalt, keys.c2sKey, keys.c2sSalt)
+                        serverConn.sendMessage(
+                            MsgType.AuthResult,
+                            ProtocolCodec.serializeAuthResult(
+                                AuthResultMsg(accepted = false, errorMessage = "访问密码错误"),
+                            ),
+                        )
+                    }
+                },
+                onDisconnected = {},
+                onError = {},
+            )
+
+            clientConn.start(
+                scope = ioScope,
+                onMessage = { type, payload ->
+                    when (type) {
+                        MsgType.ServerHello -> {
+                            val srv = ProtocolCodec.deserializeServerHello(payload)
+                            val cliEcdh = EcdhP256KeyPair()
+                            val cliNonce = NyanCrypto.randomBytes(32)
+                            val shared = cliEcdh.deriveSharedSecret(srv.serverEcdhPubKey)
+                            val keys = NyanCrypto.deriveSessionKeys(shared, srv.serverNonce, cliNonce)
+                            clientConn.sendMessage(
+                                MsgType.ClientHello,
+                                ProtocolCodec.serializeClientHello(
+                                    ClientHelloMsg(
+                                        clientName = "WrongPassClient",
+                                        deviceId = "123123123",
+                                        clientEcdhPubKey = cliEcdh.publicKeyRaw64,
+                                        clientNonce = cliNonce,
+                                        tempPasswordProof = ByteArray(32) { 0x01 },
+                                    ),
+                                ),
+                            )
+                            clientConn.enableEncryption(keys.c2sKey, keys.c2sSalt, keys.s2cKey, keys.s2cSalt)
+                        }
+
+                        MsgType.AuthResult -> {
+                            gotAuthResult.complete(ProtocolCodec.deserializeAuthResult(payload))
+                        }
+
+                        else -> Unit
+                    }
+                },
+                onDisconnected = {},
+                onError = {},
+            )
+
+            val challenge = NyanCrypto.buildIdentityChallengeHash(serverEcdh.publicKeyRaw64, serverNonce, hostDeviceId)
+            serverConn.sendMessage(
+                MsgType.ServerHello,
+                ProtocolCodec.serializeServerHello(
+                    ServerHelloMsg(
+                        hostName = "HostPC",
+                        deviceId = hostDeviceId,
+                        serverEcdhPubKey = serverEcdh.publicKeyRaw64,
+                        serverNonce = serverNonce,
+                        identityPubKey = serverIdentity.publicKeyRaw64,
+                        identitySignature = serverIdentity.signHash(challenge),
+                    ),
+                ),
+            )
+
+            val auth = withTimeout(5000L) { gotAuthResult.await() }
+            assertFalse(auth.accepted)
+            assertEquals("访问密码错误", auth.errorMessage)
+        } finally {
+            clientConn.close()
+            serverConn.close()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun testReliableUdpHotUpgradePreservesPostHandshakeFrames() = runBlocking {
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Initial Relay TCP pair
+        val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val acceptDeferred = async(Dispatchers.IO) { serverSocket.accept() }
+        val clientRelayRaw = Socket("127.0.0.1", serverSocket.localPort)
+        val serverRelayRaw = acceptDeferred.await()
+        serverSocket.close()
+
+        val clientConn = SecureConnection(TcpByteTransport(clientRelayRaw, TransportKind.RelayTcp))
+        val serverRelayConn = SecureConnection(TcpByteTransport(serverRelayRaw, TransportKind.RelayTcp))
+
+        // Loopback P2P ReliableUdpChannel pair
+        val hostUdpSock = java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val clientUdpSock = java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val hostUdp = ReliableUdpChannel(hostUdpSock)
+        val clientUdp = ReliableUdpChannel(clientUdpSock)
+
+        try {
+            val token = "hot-upgrade-race-token"
+            val authKey = ByteArray(32) { (it + 7).toByte() }
+            val epoch = 1
+
+            val hostPunch = async(Dispatchers.IO) {
+                hostUdp.punch(ioScope, token, listOf(UdpEndpoint(InetAddress.getByName("127.0.0.1"), clientUdpSock.localPort)), 3000)
+            }
+            val clientPunch = async(Dispatchers.IO) {
+                clientUdp.punch(ioScope, token, listOf(UdpEndpoint(InetAddress.getByName("127.0.0.1"), hostUdpSock.localPort)), 3000)
+            }
+            assertTrue(hostPunch.await())
+            assertTrue(clientPunch.await())
+
+            val receivedPostUpgrade = mutableListOf<String>()
+            val gotTwoFrames = CompletableDeferred<List<String>>()
+            clientConn.start(
+                scope = ioScope,
+                onMessage = { type, payload ->
+                    if (type == MsgType.ClipboardText) {
+                        synchronized(receivedPostUpgrade) {
+                            receivedPostUpgrade += String(payload, Charsets.UTF_8)
+                            if (receivedPostUpgrade.size == 2) {
+                                gotTwoFrames.complete(receivedPostUpgrade.toList())
+                            }
+                        }
+                    }
+                },
+                onDisconnected = {},
+                onError = { err -> gotTwoFrames.completeExceptionally(AssertionError(err)) },
+            )
+
+            // Host reads client's 41B NYUP, immediately writes 41B host NYUP + TWO encrypted frames back-to-back!
+            val hostUpgradeJob = async(Dispatchers.IO) {
+                val clientNyupReady = CompletableDeferred<ByteArray>()
+                val hostAcc = java.io.ByteArrayOutputStream()
+                hostUdp.startReading(
+                    scope = ioScope,
+                    onData = { chunk ->
+                        synchronized(hostAcc) {
+                            hostAcc.write(chunk)
+                            if (hostAcc.size() >= NyanCrypto.PATH_UPGRADE_HANDSHAKE_LEN && !clientNyupReady.isCompleted) {
+                                clientNyupReady.complete(hostAcc.toByteArray())
+                            }
+                        }
+                    },
+                    onClosed = {},
+                    onError = {},
+                )
+                val cliPkt = withTimeout(3000L) { clientNyupReady.await() }
+                assertTrue(NyanCrypto.verifyPathUpgradePacket(cliPkt, authKey, epoch, expectPeerIsHost = false, sessionToken = token))
+
+                val hostNyup = NyanCrypto.buildPathUpgradePacket(authKey, epoch, isHost = true, sessionToken = token)
+                val newKeys = NyanCrypto.derivePathUpgradeKeys(authKey, epoch, token)
+                val hostSendCipher = Aes256GcmCipher(newKeys.s2cKey, newKeys.s2cSalt)
+
+                fun buildEncFrame(seq: Long, text: String): ByteArray {
+                    val body = hostSendCipher.encrypt(
+                        seq,
+                        SecureConnection.buildAad(MsgType.ClipboardText.code, seq),
+                        text.toByteArray(Charsets.UTF_8),
+                    )
+                    val out = ByteArray(ProtocolConstants.FRAME_HEADER_SIZE + body.size)
+                    out[0] = 0x4E; out[1] = 0x59; out[2] = 0x41; out[3] = 0x4E
+                    out[4] = ((MsgType.ClipboardText.code ushr 8) and 0xFF).toByte()
+                    out[5] = (MsgType.ClipboardText.code and 0xFF).toByte()
+                    out[6] = ((body.size ushr 24) and 0xFF).toByte()
+                    out[7] = ((body.size ushr 16) and 0xFF).toByte()
+                    out[8] = ((body.size ushr 8) and 0xFF).toByte()
+                    out[9] = (body.size and 0xFF).toByte()
+                    System.arraycopy(body, 0, out, ProtocolConstants.FRAME_HEADER_SIZE, body.size)
+                    return out
+                }
+
+                // Frame 0 coalesced with hostNyup, AND Frame 1 sent in a separate PKT_DATA packet
+                // BEFORE client calls hotSwapTransport!
+                assertTrue(hostUdp.write(hostNyup + buildEncFrame(0L, "frame-zero-coalesced")))
+                kotlinx.coroutines.delay(25)
+                assertTrue(hostUdp.write(buildEncFrame(1L, "frame-one-post-nyup")))
+            }
+
+            val upgradeRes = clientUdp.performClientPathUpgradeHandshake(ioScope, authKey, epoch, token, 3000L)
+            assertNotNull("Client NYUP handshake failed", upgradeRes)
+            val (newKeys, leftover) = upgradeRes!!
+            // Wait until host definitely sent frame 1 BEFORE calling hotSwapTransport (reproduces the race!)
+            hostUpgradeJob.await()
+            kotlinx.coroutines.delay(50)
+
+            assertTrue(
+                clientConn.hotSwapTransport(
+                    newTransport = clientUdp,
+                    sendKey32 = newKeys.c2sKey,
+                    sendSalt4 = newKeys.c2sSalt,
+                    recvKey32 = newKeys.s2cKey,
+                    recvSalt4 = newKeys.s2cSalt,
+                    initialBytes = leftover,
+                    overrideLabel = "P2P UDP · 热升级",
+                ),
+            )
+
+            val msgs = withTimeout(5000L) { gotTwoFrames.await() }
+            assertEquals(listOf("frame-zero-coalesced", "frame-one-post-nyup"), msgs)
+        } finally {
+            clientConn.close()
+            serverRelayConn.close()
+            hostUdp.close()
+            clientUdp.close()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun testNegotiateVideoCodecForFpsMatchesRustRules() {
+        val allCaps = CodecCapBits.TILE_DELTA or CodecCapBits.H264 or CodecCapBits.HEVC or CodecCapBits.AV1
+        assertEquals(
+            VideoCodecType.Av1,
+            ProtocolCodec.negotiateVideoCodecForFps(allCaps, allCaps, VideoCodecType.H264, autoSelect = true, targetFps = 60),
+        )
+        assertEquals(
+            VideoCodecType.Hevc,
+            ProtocolCodec.negotiateVideoCodecForFps(allCaps, allCaps, VideoCodecType.Av1, autoSelect = true, targetFps = 90),
+        )
+        assertEquals(
+            VideoCodecType.Hevc,
+            ProtocolCodec.negotiateVideoCodecForFps(allCaps, allCaps, VideoCodecType.Av1, autoSelect = true, targetFps = 120),
+        )
+        val noHevc = CodecCapBits.TILE_DELTA or CodecCapBits.H264 or CodecCapBits.AV1
+        assertEquals(
+            VideoCodecType.H264,
+            ProtocolCodec.negotiateVideoCodecForFps(noHevc, noHevc, VideoCodecType.Av1, autoSelect = true, targetFps = 120),
+        )
+        // Manual override still respected when supported by both sides
+        assertEquals(
+            VideoCodecType.Av1,
+            ProtocolCodec.negotiateVideoCodecForFps(allCaps, allCaps, VideoCodecType.Av1, autoSelect = false, targetFps = 120),
+        )
     }
 }

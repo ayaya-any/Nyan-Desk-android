@@ -32,6 +32,7 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -130,6 +131,7 @@ class RendezvousClient(
     private var connectionLoopJob: Job? = null
     private var heartbeatJob: Job? = null
     private var stunRecvJob: Job? = null
+    private var stunProbeJob: Job? = null
 
     private val sendLock = Any()
     @Volatile
@@ -255,6 +257,8 @@ class RendezvousClient(
         heartbeatJob = null
         stunRecvJob?.cancel()
         stunRecvJob = null
+        stunProbeJob?.cancel()
+        stunProbeJob = null
 
         runCatching { signalSocket?.close() }
         signalSocket = null
@@ -859,40 +863,27 @@ class RendezvousClient(
                         },
                     )
 
-                    // Background P2P punch task
                     scope.launch(Dispatchers.IO) {
                         try {
-                            val fresh = quickFreshStunProbe(sock)
-                            sendFreshCandidates(token, sock.localPort, fresh)
-                            val effLocalNat = fresh?.natType ?: localNatSnap
-                            val effLocalRand = fresh?.portRandom ?: localRandomSnap
-
-                            val wonUdp = if (strategy != PunchStrategy.TcpSimultaneous) {
-                                ReliableUdpChannel.punchWithPlan(
-                                    scope = scope,
-                                    primarySocket = sock,
-                                    sessionToken = token,
-                                    strategy = strategy,
-                                    punchDelayMs = punchDelayMs,
-                                    localNatType = effLocalNat,
-                                    localPortRandom = effLocalRand,
-                                    peerNatType = peerNat,
-                                    peerPortDelta = peerDelta,
-                                    peerPortRandom = peerRandom,
-                                    peerPublicAddr = peerPub,
-                                    peerPublicV6Addr = peerPubV6,
-                                    peerLocalAddrs = peerLocalUdp,
-                                    trickleChannel = trickleCh,
-                                    timeoutMs = timeoutMs,
-                                    birthdaySocketCount = 64,
-                                    birthdaySprayPorts = 256,
-                                )
-                            } else {
-                                runCatching { sock.close() }
-                                null
-                            }
-
-                            if (wonUdp != null) {
+                            val won = executeNatPunchPlan(
+                                sock = sock,
+                                token = token,
+                                strategy = strategy,
+                                punchDelayMs = punchDelayMs,
+                                localNatSnap = localNatSnap,
+                                localRandomSnap = localRandomSnap,
+                                peerNat = peerNat,
+                                peerDelta = peerDelta,
+                                peerRandom = peerRandom,
+                                peerPub = peerPub,
+                                peerPubV6 = peerPubV6,
+                                peerPubTcp = peerPubTcp,
+                                peerLocalUdp = peerLocalUdp,
+                                peerLocalTcp = peerLocalTcp,
+                                trickleCh = trickleCh,
+                                timeoutMs = timeoutMs,
+                            )
+                            if (won != null) {
                                 sendSignalJson(
                                     JSONObject().apply {
                                         put("type", "punch_result")
@@ -900,41 +891,11 @@ class RendezvousClient(
                                         put("succeeded", true)
                                     },
                                 )
-                                upgradeCh.trySend(
-                                    HotUpgradeTransport.P2pUdp(
-                                        channel = wonUdp,
-                                        epoch = 1,
-                                        sessionToken = token,
-                                        label = "P2P UDP (${strategy.label})",
-                                    ),
-                                )
-                            } else {
-                                // Parallel TCP punch fallback if TCP candidates exist
-                                val tcpCands = buildList {
-                                    if (peerPubTcp.isNotBlank()) add(peerPubTcp)
-                                    addAll(peerLocalTcp)
-                                }
-                                val tcpSock = if (tcpCands.isNotEmpty()) {
-                                    tryTcpSimultaneousPunch(token, tcpCands, 2500)
-                                } else {
-                                    null
-                                }
-                                if (tcpSock != null) {
-                                    sendSignalJson(
-                                        JSONObject().apply {
-                                            put("type", "punch_result")
-                                            put("session_token", token)
-                                            put("succeeded", true)
-                                        },
-                                    )
-                                    upgradeCh.trySend(
-                                        HotUpgradeTransport.P2pTcp(
-                                            socket = tcpSock,
-                                            epoch = 1,
-                                            sessionToken = token,
-                                            label = "P2P TCP (同时打开)",
-                                        ),
-                                    )
+                                if (!upgradeCh.trySend(won).isSuccess) {
+                                    when (won) {
+                                        is HotUpgradeTransport.P2pUdp -> won.channel.close()
+                                        is HotUpgradeTransport.P2pTcp -> runCatching { won.socket.close() }
+                                    }
                                 }
                             }
                         } finally {
@@ -958,28 +919,25 @@ class RendezvousClient(
                     attempt.onStatus("正在执行 ${strategy.label}...")
                     scope.launch(Dispatchers.IO) {
                         try {
-                            val fresh = quickFreshStunProbe(sock)
-                            sendFreshCandidates(token, sock.localPort, fresh)
-                            val ch = ReliableUdpChannel.punchWithPlan(
-                                scope = scope,
-                                primarySocket = sock,
-                                sessionToken = token,
+                            val won = executeNatPunchPlan(
+                                sock = sock,
+                                token = token,
                                 strategy = strategy,
                                 punchDelayMs = punchDelayMs,
-                                localNatType = fresh?.natType ?: localNatSnap,
-                                localPortRandom = fresh?.portRandom ?: localRandomSnap,
-                                peerNatType = peerNat,
-                                peerPortDelta = peerDelta,
-                                peerPortRandom = peerRandom,
-                                peerPublicAddr = peerPub,
-                                peerPublicV6Addr = peerPubV6,
-                                peerLocalAddrs = peerLocalUdp,
-                                trickleChannel = trickleCh,
+                                localNatSnap = localNatSnap,
+                                localRandomSnap = localRandomSnap,
+                                peerNat = peerNat,
+                                peerDelta = peerDelta,
+                                peerRandom = peerRandom,
+                                peerPub = peerPub,
+                                peerPubV6 = peerPubV6,
+                                peerPubTcp = peerPubTcp,
+                                peerLocalUdp = peerLocalUdp,
+                                peerLocalTcp = peerLocalTcp,
+                                trickleCh = trickleCh,
                                 timeoutMs = timeoutMs,
-                                birthdaySocketCount = 64,
-                                birthdaySprayPorts = 256,
                             )
-                            if (ch != null) {
+                            if (won != null) {
                                 sendSignalJson(
                                     JSONObject().apply {
                                         put("type", "punch_result")
@@ -990,12 +948,16 @@ class RendezvousClient(
                                 synchronized(attemptLock) {
                                     if (currentAttempt === attempt) currentAttempt = null
                                 }
+                                val transport: ByteTransport = when (won) {
+                                    is HotUpgradeTransport.P2pUdp -> won.channel
+                                    is HotUpgradeTransport.P2pTcp -> TcpByteTransport(won.socket, TransportKind.P2pTcp)
+                                }
                                 attempt.result.complete(
                                     Result.success(
                                         RendezvousConnectOutcome(
-                                            transport = ch,
+                                            transport = transport,
                                             sameAccountAuthToken = attempt.sameAccountAuthToken,
-                                            customTransportLabel = "P2P UDP (${strategy.label})",
+                                            customTransportLabel = won.label,
                                         ),
                                     ),
                                 )
@@ -1182,11 +1144,20 @@ class RendezvousClient(
         }
     }
 
+    private fun localGlobalIpv6UdpAddr(udpPort: Int): String {
+        if (udpPort <= 0) return ""
+        val v6 = LanDiscovery.localIpAddresses().firstOrNull { it.contains(':') } ?: return ""
+        return ReliableUdpChannel.formatEndpoint(v6, udpPort)
+    }
+
     private fun sendNatCapabilities() {
+        val warmPort = synchronized(warmUdpLock) { warmUdp?.localPort ?: 0 }
+        val v6Addr = localGlobalIpv6UdpAddr(warmPort)
         val obj = JSONObject().apply {
             put("type", "nat_capabilities")
             natPortDelta?.let { put("nat_port_delta", it) }
             if (natPortRandom) put("nat_port_random", true)
+            if (v6Addr.isNotBlank()) put("public_udp_v6_addr", v6Addr)
             if (observedIpStr.isNotBlank() && observedTcpPort > 0) {
                 put("public_tcp_addr", ReliableUdpChannel.formatEndpoint(observedIpStr, observedTcpPort))
             }
@@ -1279,11 +1250,13 @@ class RendezvousClient(
         for (ip in LanDiscovery.localIpAddresses()) {
             localArr.put(ReliableUdpChannel.formatEndpoint(ip, localUdpPort))
         }
+        val v6Addr = localGlobalIpv6UdpAddr(localUdpPort)
         val obj = JSONObject().apply {
             put("type", "fresh_candidates")
             put("session_token", token)
             val pub = fresh?.publicAddr?.takeIf { it.isNotBlank() } ?: publicUdpAddr
             if (pub.isNotBlank()) put("public_udp_addr", pub)
+            if (v6Addr.isNotBlank()) put("public_udp_v6_addr", v6Addr)
             (fresh?.portDelta ?: natPortDelta)?.let { put("nat_port_delta", it) }
             if (fresh?.portRandom ?: natPortRandom) put("nat_port_random", true)
             put("local_udp_addrs", localArr)
@@ -1291,8 +1264,135 @@ class RendezvousClient(
         sendSignalJson(obj)
     }
 
-    private fun tryTcpSimultaneousPunch(token: String, candidates: List<String>, timeoutMs: Int): Socket? {
-        val eps = ReliableUdpChannel.parseEndpoints(candidates)
+    /**
+     * Unified multi-strategy NAT punch executor (matching Windows `rendezvous.rs::execute_nat_punch_plan`):
+     * runs fresh STUN + trickle `FreshCandidates`, then races UDP hole-punching alongside delayed
+     * TCP Simultaneous Open (or immediate TCP Simultaneous Open when `strategy == TcpSimultaneous`).
+     */
+    private suspend fun executeNatPunchPlan(
+        sock: DatagramSocket,
+        token: String,
+        strategy: PunchStrategy,
+        punchDelayMs: Int,
+        localNatSnap: NatType,
+        localRandomSnap: Boolean,
+        peerNat: NatType,
+        peerDelta: Int?,
+        peerRandom: Boolean,
+        peerPub: String,
+        peerPubV6: String,
+        peerPubTcp: String,
+        peerLocalUdp: List<String>,
+        peerLocalTcp: List<String>,
+        trickleCh: Channel<TrickleUdpUpdate>,
+        timeoutMs: Int,
+    ): HotUpgradeTransport? {
+        val fresh = quickFreshStunProbe(sock)
+        sendFreshCandidates(token, sock.localPort, fresh)
+        val effLocalNat = fresh?.natType ?: localNatSnap
+        val effLocalRand = fresh?.portRandom ?: localRandomSnap
+
+        val tcpCands = buildList {
+            if (peerPubTcp.isNotBlank()) add(peerPubTcp)
+            addAll(peerLocalTcp)
+        }
+        val runUdp = strategy != PunchStrategy.TcpSimultaneous
+        val tcpDelayMs = if (strategy == PunchStrategy.TcpSimultaneous) 0L else 3200L
+        val tcpBudgetMs = (timeoutMs.toLong() - tcpDelayMs).coerceAtLeast(0L)
+        val canTryTcp = tcpCands.isNotEmpty() && tcpBudgetMs >= 400L
+
+        val remaining = AtomicInteger((if (runUdp) 1 else 0) + (if (canTryTcp) 1 else 0))
+        if (remaining.get() == 0) {
+            runCatching { sock.close() }
+            return null
+        }
+
+        val winner = CompletableDeferred<HotUpgradeTransport?>()
+        var udpJob: Job? = null
+        var tcpJob: Job? = null
+
+        if (runUdp) {
+            udpJob = scope.launch(Dispatchers.IO) {
+                val wonUdp = ReliableUdpChannel.punchWithPlan(
+                    scope = scope,
+                    primarySocket = sock,
+                    sessionToken = token,
+                    strategy = strategy,
+                    punchDelayMs = punchDelayMs,
+                    localNatType = effLocalNat,
+                    localPortRandom = effLocalRand,
+                    peerNatType = peerNat,
+                    peerPortDelta = peerDelta,
+                    peerPortRandom = peerRandom,
+                    peerPublicAddr = peerPub,
+                    peerPublicV6Addr = peerPubV6,
+                    peerLocalAddrs = peerLocalUdp,
+                    trickleChannel = trickleCh,
+                    timeoutMs = timeoutMs,
+                    birthdaySocketCount = 64,
+                    birthdaySprayPorts = 256,
+                )
+                if (wonUdp != null) {
+                    val candidate = HotUpgradeTransport.P2pUdp(
+                        channel = wonUdp,
+                        epoch = 1,
+                        sessionToken = token,
+                        label = "P2P UDP (${strategy.label})",
+                    )
+                    if (winner.complete(candidate)) {
+                        tcpJob?.cancel()
+                    } else {
+                        wonUdp.close()
+                    }
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(null)
+                }
+            }
+        } else {
+            runCatching { sock.close() }
+        }
+
+        if (canTryTcp) {
+            tcpJob = scope.launch(Dispatchers.IO) {
+                if (tcpDelayMs > 0L) {
+                    delay(tcpDelayMs)
+                } else if (punchDelayMs > 0) {
+                    delay(punchDelayMs.coerceAtMost(500).toLong())
+                }
+                if (!isActive || winner.isCompleted) {
+                    if (remaining.decrementAndGet() == 0) winner.complete(null)
+                    return@launch
+                }
+                val tcpSock = tryTcpSimultaneousPunch(token, tcpCands, tcpBudgetMs.toInt())
+                if (tcpSock != null) {
+                    val candidate = HotUpgradeTransport.P2pTcp(
+                        socket = tcpSock,
+                        epoch = 1,
+                        sessionToken = token,
+                        label = "P2P TCP (同时打开)",
+                    )
+                    if (winner.complete(candidate)) {
+                        udpJob?.cancel()
+                    } else {
+                        runCatching { tcpSock.close() }
+                    }
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(null)
+                }
+            }
+        }
+
+        val won = try {
+            winner.await()
+        } finally {
+            udpJob?.cancel()
+            tcpJob?.cancel()
+        }
+        return won
+    }
+
+    private suspend fun tryTcpSimultaneousPunch(token: String, candidates: List<String>, timeoutMs: Int): Socket? {
+        val eps = ReliableUdpChannel.parseEndpoints(candidates).take(12)
         if (eps.isEmpty()) return null
         val expected = ByteArray(36)
         expected[0] = 'N'.code.toByte(); expected[1] = 'Y'.code.toByte(); expected[2] = 'T'.code.toByte(); expected[3] = 'P'.code.toByte()
@@ -1300,27 +1400,35 @@ class RendezvousClient(
         System.arraycopy(tokBytes, 0, expected, 4, minOf(tokBytes.size, 32))
 
         val deadline = System.currentTimeMillis() + timeoutMs.toLong()
-        for (ep in eps) {
-            if (System.currentTimeMillis() >= deadline) break
-            val sock = Socket()
-            try {
-                sock.reuseAddress = true
-                sock.tcpNoDelay = true
-                val rem = (deadline - System.currentTimeMillis()).coerceIn(300L, 1200L).toInt()
-                sock.connect(InetSocketAddress(ep.address, ep.port), rem)
-                sock.soTimeout = 1000
-                val out = sock.getOutputStream()
-                out.write(expected)
-                out.flush()
-                val remote = ByteArray(36)
-                DataInputStream(sock.getInputStream()).readFully(remote)
-                if (remote.contentEquals(expected)) {
-                    sock.soTimeout = 0
-                    return sock
+        for (round in 0 until 8) {
+            val now = System.currentTimeMillis()
+            if (now >= deadline || !kotlinx.coroutines.currentCoroutineContext().isActive) break
+            for (ep in eps) {
+                val remMs = deadline - System.currentTimeMillis()
+                if (remMs <= 0L || !kotlinx.coroutines.currentCoroutineContext().isActive) break
+                val sock = Socket()
+                try {
+                    sock.reuseAddress = true
+                    sock.tcpNoDelay = true
+                    val connectTimeout = remMs.coerceIn(250L, 900L).toInt()
+                    sock.connect(InetSocketAddress(ep.address, ep.port), connectTimeout)
+                    sock.soTimeout = 1000
+                    val out = sock.getOutputStream()
+                    out.write(expected)
+                    out.flush()
+                    val remote = ByteArray(36)
+                    DataInputStream(sock.getInputStream()).readFully(remote)
+                    if (remote.contentEquals(expected)) {
+                        sock.soTimeout = 0
+                        return sock
+                    }
+                    runCatching { sock.close() }
+                } catch (_: Exception) {
+                    runCatching { sock.close() }
                 }
-                runCatching { sock.close() }
-            } catch (_: Exception) {
-                runCatching { sock.close() }
+            }
+            if (round < 7 && System.currentTimeMillis() + 220L < deadline) {
+                delay(220)
             }
         }
         return null
@@ -1347,6 +1455,8 @@ class RendezvousClient(
 
     private fun takeWarmUdpSocket(): DatagramSocket {
         val taken = synchronized(warmUdpLock) {
+            stunProbeJob?.cancel()
+            stunProbeJob = null
             stunRecvJob?.cancel()
             stunRecvJob = null
             val existing = warmUdp
@@ -1380,19 +1490,28 @@ class RendezvousClient(
             runCatching { sock.send(DatagramPacket(pkt, pkt.size, serverIp, port)) }
         }
 
-        txPrimary = nextTxId.getAndIncrement()
-        primarySentMs = System.currentTimeMillis()
-        sendProbe(effectiveStunPrimary, txPrimary)
-        if (effectiveStunSecondary > 0 && effectiveStunSecondary != effectiveStunPrimary) {
-            txSecondary = nextTxId.getAndIncrement()
-            sendProbe(effectiveStunSecondary, txSecondary)
-        }
-        if (effectiveStunTertiary > 0 &&
-            effectiveStunTertiary != effectiveStunPrimary &&
-            effectiveStunTertiary != effectiveStunSecondary
-        ) {
-            txTertiary = nextTxId.getAndIncrement()
-            sendProbe(effectiveStunTertiary, txTertiary)
+        stunProbeJob?.cancel()
+        stunProbeJob = scope.launch(Dispatchers.IO) {
+            // Space the 3 STUN probes sequentially (35ms apart) so Symmetric NAT port strides
+            // are allocated in strict primary -> secondary -> tertiary order without reordering.
+            txPrimary = nextTxId.getAndIncrement()
+            primarySentMs = System.currentTimeMillis()
+            sendProbe(effectiveStunPrimary, txPrimary)
+            if (effectiveStunSecondary > 0 && effectiveStunSecondary != effectiveStunPrimary) {
+                delay(35)
+                if (!running || sock.isClosed) return@launch
+                txSecondary = nextTxId.getAndIncrement()
+                sendProbe(effectiveStunSecondary, txSecondary)
+            }
+            if (effectiveStunTertiary > 0 &&
+                effectiveStunTertiary != effectiveStunPrimary &&
+                effectiveStunTertiary != effectiveStunSecondary
+            ) {
+                delay(35)
+                if (!running || sock.isClosed) return@launch
+                txTertiary = nextTxId.getAndIncrement()
+                sendProbe(effectiveStunTertiary, txTertiary)
+            }
         }
     }
 

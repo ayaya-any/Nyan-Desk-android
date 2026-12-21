@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong
 class SecureConnection(
     @Volatile
     private var transport: ByteTransport,
+    initialTransportLabel: String? = null,
 ) {
     private data class PendingFrame(val type: MsgType, val payload: ByteArray)
 
@@ -41,7 +42,7 @@ class SecureConnection(
     private val transportGeneration = AtomicLong(1L)
 
     @Volatile
-    private var customTransportLabel: String? = null
+    private var customTransportLabel: String? = initialTransportLabel
     @Volatile
     private var onMessageCb: ((MsgType, ByteArray) -> Unit)? = null
     @Volatile
@@ -57,6 +58,7 @@ class SecureConnection(
     @Volatile
     private var encrypted: Boolean = false
     private var sendCipher: Aes256GcmCipher? = null
+    @Volatile
     private var recvCipher: Aes256GcmCipher? = null
     private var sendSeq: Long = 0L
     private var recvSeq: Long = 0L
@@ -73,6 +75,10 @@ class SecureConnection(
     private var lastMediaAckSentMs = 0L
 
     val transportLabel: String get() = customTransportLabel ?: transport.transportKind.label
+
+    fun setCustomTransportLabel(label: String?) {
+        customTransportLabel = label
+    }
     val transportKind: TransportKind get() = transport.transportKind
     val peerAddress: String get() = transport.peerAddress
     val peerPort: Int get() = transport.peerPort
@@ -105,12 +111,16 @@ class SecureConnection(
     ) {
         // Flush any remaining unencrypted handshake frames before switching ciphers
         drainOutgoingQueues(forceAll = true)
-        synchronized(writeLock) {
-            sendCipher = Aes256GcmCipher(sendKey32, sendSalt4)
-            recvCipher = Aes256GcmCipher(recvKey32, recvSalt4)
-            sendSeq = 0L
-            recvSeq = 0L
-            encrypted = true
+        // Lock order is strictly recvLock -> writeLock everywhere to avoid ABBA deadlock
+        // with processIncomingBytes(recvLock) -> onMessage -> sendMessage(writeLock).
+        synchronized(recvLock) {
+            synchronized(writeLock) {
+                sendCipher = Aes256GcmCipher(sendKey32, sendSalt4)
+                recvCipher = Aes256GcmCipher(recvKey32, recvSalt4)
+                sendSeq = 0L
+                recvSeq = 0L
+                encrypted = true
+            }
         }
     }
 
@@ -273,7 +283,7 @@ class SecureConnection(
                 payload
             }
 
-            if (body.size > ProtocolConstants.MAX_PACKET_PAYLOAD_SIZE) {
+            if (body.size > MAX_WIRE_FRAME_BODY_SIZE) {
                 return false
             }
 
@@ -358,8 +368,9 @@ class SecureConnection(
         val oldTransport = transport
         val nextGen = transportGeneration.incrementAndGet()
 
-        synchronized(writeLock) {
-            synchronized(recvLock) {
+        // Lock order is strictly recvLock -> writeLock to match processIncomingBytes -> sendMessage.
+        synchronized(recvLock) {
+            synchronized(writeLock) {
                 (oldTransport as? ReliableUdpChannel)?.setMediaDatagramCallback(null)
                 synchronized(mediaReassemblerLock) {
                     mediaReassembler.reset()
@@ -379,8 +390,8 @@ class SecureConnection(
             }
         }
 
-        attachTransportCallbacks(scope, newTransport, nextGen)
-
+        // Process any caller-supplied leading bytes BEFORE attaching newTransport's callbacks so
+        // pre-buffered chunks on newTransport always follow initialBytes in strict stream order.
         if (initialBytes.isNotEmpty()) {
             val onMsg = onMessageCb
             val onErr = onErrorCb
@@ -391,6 +402,10 @@ class SecureConnection(
                     }
                 }
             }
+        }
+
+        if (isOpen && transportGeneration.get() == nextGen) {
+            attachTransportCallbacks(scope, newTransport, nextGen)
         }
 
         // Flush any queued frames over the new P2P transport immediately
@@ -504,7 +519,7 @@ class SecureConnection(
             val rawType = readUShortBE(recvBuf, recvReadPos + 4)
             val bodyLen = readIntBE(recvBuf, recvReadPos + 6)
 
-            if (magic != ProtocolConstants.FRAME_MAGIC || bodyLen < 0 || bodyLen > ProtocolConstants.MAX_PACKET_PAYLOAD_SIZE) {
+            if (magic != ProtocolConstants.FRAME_MAGIC || bodyLen < 0 || bodyLen > MAX_WIRE_FRAME_BODY_SIZE) {
                 onError("协议帧头校验失败")
                 close()
                 return
@@ -556,6 +571,7 @@ class SecureConnection(
     }
 
     companion object {
+        const val MAX_WIRE_FRAME_BODY_SIZE: Int = ProtocolConstants.MAX_PACKET_PAYLOAD_SIZE + 64
         const val BULK_BACKPRESSURE_BYTES: Long = 64L * 1024L
         const val VIDEO_BACKPRESSURE_BYTES: Long = 384L * 1024L
         const val AUDIO_BACKPRESSURE_BYTES: Long = 512L * 1024L

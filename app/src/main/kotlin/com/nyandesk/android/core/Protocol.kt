@@ -16,7 +16,8 @@ object ProtocolConstants {
 }
 
 enum class MsgType(val code: Int) {
-    // Handshake (unencrypted, authenticated via ECDH + ECDSA identity + PBKDF2/HMAC)
+    // Handshake: ServerHello and ClientHello are plaintext (authenticated via ECDH + ECDSA identity + PBKDF2/HMAC);
+    // AES-256-GCM is activated immediately after ClientHello so AuthResult is the first encrypted frame (s2c seq = 0).
     ServerHello(0x0001),
     ClientHello(0x0002),
     AuthResult(0x0003),
@@ -722,16 +723,44 @@ object ProtocolCodec {
         clientDecodeCaps: Int,
         requested: VideoCodecType,
         autoSelect: Boolean,
+    ): VideoCodecType = negotiateVideoCodecForFps(
+        hostEncodeCaps = hostEncodeCaps,
+        clientDecodeCaps = clientDecodeCaps,
+        requested = requested,
+        autoSelect = autoSelect,
+        targetFps = 60,
+    )
+
+    /**
+     * Frame-rate-aware deterministic codec selection matching Rust
+     * `nyan_wire::negotiate_video_codec_for_fps`: at 90/120 FPS prefer low-latency
+     * HEVC > H.264 > AV1 > TileDelta; otherwise AV1 > HEVC > H.264 > TileDelta.
+     */
+    fun negotiateVideoCodecForFps(
+        hostEncodeCaps: Int,
+        clientDecodeCaps: Int,
+        requested: VideoCodecType,
+        autoSelect: Boolean,
+        targetFps: Int,
     ): VideoCodecType {
         val common = hostEncodeCaps and clientDecodeCaps
         if (!autoSelect && (common and requested.capBit) != 0) {
             return requested
         }
-        return when {
-            (common and CodecCapBits.AV1) != 0 -> VideoCodecType.Av1
-            (common and CodecCapBits.HEVC) != 0 -> VideoCodecType.Hevc
-            (common and CodecCapBits.H264) != 0 -> VideoCodecType.H264
-            else -> VideoCodecType.TileDelta
+        return if (targetFps >= 90) {
+            when {
+                (common and CodecCapBits.HEVC) != 0 -> VideoCodecType.Hevc
+                (common and CodecCapBits.H264) != 0 -> VideoCodecType.H264
+                (common and CodecCapBits.AV1) != 0 -> VideoCodecType.Av1
+                else -> VideoCodecType.TileDelta
+            }
+        } else {
+            when {
+                (common and CodecCapBits.AV1) != 0 -> VideoCodecType.Av1
+                (common and CodecCapBits.HEVC) != 0 -> VideoCodecType.Hevc
+                (common and CodecCapBits.H264) != 0 -> VideoCodecType.H264
+                else -> VideoCodecType.TileDelta
+            }
         }
     }
 

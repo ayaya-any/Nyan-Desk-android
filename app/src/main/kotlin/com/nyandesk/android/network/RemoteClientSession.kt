@@ -113,6 +113,8 @@ class RemoteClientSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val localDecodeCaps: Int = H264HardwareDecoder.probeDecodeCaps()
+    @Volatile
+    private var effectiveDecodeCaps: Int = localDecodeCaps
 
     private val _uiState = MutableStateFlow(SessionUiState(localDecodeCaps = localDecodeCaps))
     val uiState: StateFlow<SessionUiState> = _uiState.asStateFlow()
@@ -126,6 +128,7 @@ class RemoteClientSession(
     private val _fileBrowserState = MutableStateFlow(RemoteBrowserState())
     val fileBrowserState: StateFlow<RemoteBrowserState> = _fileBrowserState.asStateFlow()
 
+    @Volatile
     private var connection: SecureConnection? = null
     private var fileController: RemoteFileController? = null
     private var fileForwardJob: Job? = null
@@ -136,6 +139,7 @@ class RemoteClientSession(
     private var upgradeJob: Job? = null
 
     private var ecdh: EcdhP256KeyPair? = null
+    @Volatile
     private var pendingKeys: SessionKeys? = null
     @Volatile
     private var peerHostCaps: CodecCapabilitiesMsg? = null
@@ -186,26 +190,46 @@ class RemoteClientSession(
     private var stillFrameActive = false
     @Volatile
     private var udpFecActive = false
+    @Volatile
+    private var audioDowngradedToAdpcm = false
 
     private val tileDecoder = TileDeltaDecoder()
     private val audioEngine = AudioPlaybackEngine()
     private val opusDecoder = OpusAudioDecoder()
-    private val h264Decoder = H264HardwareDecoder(
+    private val h264Decoder: H264HardwareDecoder = H264HardwareDecoder(
         onNeedKeyframe = { requestKeyframe() },
         onHardwareFailure = { reason ->
             if (authenticated) {
                 val active = _uiState.value.activeVideoCodec
+                // Strip the failed codec bit so future negotiation never picks it again in this session
+                effectiveDecodeCaps = effectiveDecodeCaps and active.capBit.inv()
                 val nextCodec = when (active) {
-                    VideoCodecType.Av1 -> VideoCodecType.Hevc
+                    VideoCodecType.Av1 -> {
+                        if ((effectiveDecodeCaps and CodecCapBits.HEVC) != 0) VideoCodecType.Hevc else VideoCodecType.H264
+                    }
                     VideoCodecType.Hevc -> VideoCodecType.H264
                     else -> VideoCodecType.TileDelta
                 }
+                if (nextCodec.isHardwareStream) {
+                    // Clear MediaCodec failure latch so the fallback HW codec can initialize cleanly
+                    h264Decoder.reset()
+                }
                 autoSelectCodec = false
-                updateSessionConfig(config.copy(preferredCodec = nextCodec))
+                config = config.copy(preferredCodec = nextCodec)
                 _uiState.value = _uiState.value.copy(
+                    config = config,
                     autoSelectCodec = false,
+                    localDecodeCaps = effectiveDecodeCaps,
                     statusText = "${active.label} 硬解不可用($reason)，已自动回退至 ${nextCodec.label}",
                 )
+                scope.launch {
+                    val conn = connection ?: return@launch
+                    sendCodecCapabilities(conn)
+                    conn.sendMessage(
+                        MsgType.SessionConfig,
+                        ProtocolCodec.serializeSessionConfig(effectiveSessionConfig(config)),
+                    )
+                }
             }
         },
     )
@@ -283,7 +307,7 @@ class RemoteClientSession(
                     },
                 )
                 sameAccountAuthToken = outcome.sameAccountAuthToken
-                attachAndStart(outcome.transport, outcome.upgradeChannel)
+                attachAndStart(outcome.transport, outcome.upgradeChannel, outcome.customTransportLabel)
             } catch (e: Exception) {
                 if (!manualDisconnect.get()) {
                     failSession(e.message ?: "通过中继服务连接失败")
@@ -333,6 +357,8 @@ class RemoteClientSession(
         _stillOverlayBitmap.value = null
         stillFrameActive = false
         udpFecActive = false
+        effectiveDecodeCaps = localDecodeCaps
+        audioDowngradedToAdpcm = false
 
         if (!silent) {
             _uiState.value = _uiState.value.copy(
@@ -369,8 +395,18 @@ class RemoteClientSession(
         }
     }
 
+    private fun effectiveSessionConfig(raw: SessionConfigMsg): SessionConfigMsg {
+        val canUseOpus = OpusAudioDecoder.isSupported() && !opusDecoder.isFailed && !audioDowngradedToAdpcm
+        return if (raw.preferredAudioCodec == AudioCodecType.Opus && !canUseOpus) {
+            raw.copy(preferredAudioCodec = AudioCodecType.ImaAdpcm)
+        } else {
+            raw
+        }
+    }
+
     fun updateSessionConfig(newCfg: SessionConfigMsg) {
         val codecChanged = newCfg.preferredCodec != config.preferredCodec
+        val wasAuto = autoSelectCodec
         config = newCfg
         if (codecChanged) {
             autoSelectCodec = false
@@ -385,10 +421,13 @@ class RemoteClientSession(
         if (authenticated) {
             scope.launch {
                 val conn = connection ?: return@launch
-                if (codecChanged) {
+                if (codecChanged || wasAuto != autoSelectCodec) {
                     sendCodecCapabilities(conn)
                 }
-                conn.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(newCfg))
+                conn.sendMessage(
+                    MsgType.SessionConfig,
+                    ProtocolCodec.serializeSessionConfig(effectiveSessionConfig(newCfg)),
+                )
             }
         }
     }
@@ -402,7 +441,7 @@ class RemoteClientSession(
         }
         return CodecCapabilitiesMsg(
             encodeCaps = CodecCapBits.TILE_DELTA,
-            decodeCaps = localDecodeCaps,
+            decodeCaps = effectiveDecodeCaps,
             maxWidth = 3840,
             maxHeight = 2160,
             maxFps = 120,
@@ -560,8 +599,9 @@ class RemoteClientSession(
     private fun attachAndStart(
         transport: ByteTransport,
         upgradeChannel: Channel<HotUpgradeTransport>? = null,
+        customTransportLabel: String? = null,
     ) {
-        val conn = SecureConnection(transport)
+        val conn = SecureConnection(transport, initialTransportLabel = customTransportLabel)
         connection = conn
 
         val fc = RemoteFileController(context, scope) { type, payload ->
@@ -575,7 +615,20 @@ class RemoteClientSession(
         if (upgradeChannel != null) {
             upgradeJob?.cancel()
             upgradeJob = scope.launch(Dispatchers.IO) {
-                val upg = runCatching { upgradeChannel.receive() }.getOrNull() ?: return@launch
+                fun resetRelayLabelIfPending(active: SecureConnection?) {
+                    if (active === connection && active != null && active.transportLabel.contains("后台穿透")) {
+                        active.setCustomTransportLabel("加密中继")
+                        _uiState.value = _uiState.value.copy(
+                            stats = _uiState.value.stats.copy(transportLabel = "加密中继"),
+                        )
+                    }
+                }
+
+                val upg = runCatching { upgradeChannel.receive() }.getOrNull()
+                if (upg == null) {
+                    resetRelayLabelIfPending(conn)
+                    return@launch
+                }
                 // Wait until primary Relay session completes authentication so authKey is established.
                 var waitedMs = 0L
                 while (isActive && !manualDisconnect.get() && (!authenticated || pendingKeys == null) && waitedMs < 15_000L) {
@@ -628,7 +681,11 @@ class RemoteClientSession(
                                         udpFecActive = udpFecActive,
                                     ),
                                 )
+                            } else {
+                                resetRelayLabelIfPending(activeConn)
                             }
+                        } else {
+                            resetRelayLabelIfPending(activeConn)
                         }
                     }
                     is HotUpgradeTransport.P2pTcp -> {
@@ -694,6 +751,7 @@ class RemoteClientSession(
                         }
                         if (!swapped) {
                             runCatching { sock.close() }
+                            resetRelayLabelIfPending(activeConn)
                         }
                     }
                 }
@@ -742,6 +800,10 @@ class RemoteClientSession(
         }
 
         when (type) {
+            MsgType.Ping -> {
+                connection?.sendMessage(MsgType.Pong, payload)
+            }
+
             MsgType.Pong -> {
                 val sentMs = runCatching { ProtocolCodec.deserializePong(payload) }.getOrNull() ?: return
                 lastRttMs = (System.currentTimeMillis() - sentMs).coerceAtLeast(0L).toInt()
@@ -902,7 +964,19 @@ class RemoteClientSession(
                 "主机身份已验证 (TOFU)，正在校验访问密码..."
             },
         )
-        connection?.sendMessage(MsgType.ClientHello, ProtocolCodec.serializeClientHello(cli))
+        val conn = connection
+        if (conn == null || !conn.sendMessage(MsgType.ClientHello, ProtocolCodec.serializeClientHello(cli))) {
+            failSession("发送客户端握手消息失败")
+            return
+        }
+        // Align with Nyan-Desk-Core / Windows Host: activate AES-256-GCM immediately after
+        // sending plaintext ClientHello so encrypted AuthResult (s2c seq = 0) decrypts cleanly.
+        conn.enableEncryption(
+            sendKey32 = keys.c2sKey,
+            sendSalt4 = keys.c2sSalt,
+            recvKey32 = keys.s2cKey,
+            recvSalt4 = keys.s2cSalt,
+        )
     }
 
     private fun handleAuthResult(payload: ByteArray) {
@@ -923,13 +997,6 @@ class RemoteClientSession(
             return
         }
 
-        conn.enableEncryption(
-            sendKey32 = keys.c2sKey,
-            sendSalt4 = keys.c2sSalt,
-            recvKey32 = keys.s2cKey,
-            recvSalt4 = keys.s2cSalt,
-        )
-
         authenticated = true
         lastRxBytes = conn.totalBytesReceived
         lastFeedbackRxBytes = conn.totalBytesReceived
@@ -948,7 +1015,10 @@ class RemoteClientSession(
         )
 
         sendCodecCapabilities(conn)
-        conn.sendMessage(MsgType.SessionConfig, ProtocolCodec.serializeSessionConfig(config))
+        conn.sendMessage(
+            MsgType.SessionConfig,
+            ProtocolCodec.serializeSessionConfig(effectiveSessionConfig(config)),
+        )
         startBackgroundTimers()
     }
 
@@ -1029,6 +1099,15 @@ class RemoteClientSession(
                 if (pcm != null && pcm.isNotEmpty()) {
                     lastAudioCodecName = "Opus"
                     audioEngine.playPcm16(pcm, af.sampleRate, af.channels)
+                } else if ((!OpusAudioDecoder.isSupported() || opusDecoder.isFailed) && !audioDowngradedToAdpcm) {
+                    audioDowngradedToAdpcm = true
+                    val downgraded = effectiveSessionConfig(config)
+                    scope.launch {
+                        connection?.sendMessage(
+                            MsgType.SessionConfig,
+                            ProtocolCodec.serializeSessionConfig(downgraded),
+                        )
+                    }
                 }
             }
 

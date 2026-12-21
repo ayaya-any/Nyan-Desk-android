@@ -17,7 +17,10 @@ class OpusAudioDecoder {
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
     private var ptsUs: Long = 0L
+    @Volatile
     private var failed: Boolean = false
+
+    val isFailed: Boolean get() = failed
 
     @Synchronized
     fun decode(opusPacket: ByteArray, sampleRate: Int = 48000, channels: Int = 2): ShortArray? {

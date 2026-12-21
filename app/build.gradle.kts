@@ -9,14 +9,14 @@ val resolvedVersionName = providers.gradleProperty("appVersionName")
   .orElse(providers.environmentVariable("APP_VERSION_NAME"))
   .orNull
   ?.takeIf { it.isNotBlank() }
-  ?: "0.2.0"
+  ?: "0.2.2"
 
 val resolvedVersionCode = providers.gradleProperty("appVersionCode")
   .orElse(providers.environmentVariable("APP_VERSION_CODE"))
   .orNull
   ?.toIntOrNull()
   ?.coerceAtLeast(1)
-  ?: 200
+  ?: 202
 
 val releaseKeystorePath = providers.gradleProperty("nyanKeystorePath")
   .orElse(providers.environmentVariable("NYAN_KEYSTORE_PATH"))

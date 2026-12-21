@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_override:
-        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.1.0）'
+        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.2.2）'
         required: false
-        default: 'v0.1.0'
+        default: 'v0.2.2'
 
 permissions:
   contents: write
@@ -35,7 +35,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             TAG="${{ github.event.inputs.tag_override }}"
-            TAG="${TAG:-v0.1.0}"
+            TAG="${TAG:-v0.2.2}"
           fi
           VERSION_NAME="${TAG#v}"
           BASE_VER="${VERSION_NAME%%-*}"
